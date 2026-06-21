@@ -1,0 +1,69 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "photorganizer"
+version = "2.0.0"
+description = "Organize, clean, and convert your photo collection — sorts media into YEAR/MM folders by capture date."
+readme = "README_v2.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Giorgos Skourtsidis" }]
+keywords = ["photo", "organizer", "exif", "raw", "duplicates"]
+
+dependencies = [
+    "pillow>=10.0",
+    "rawpy>=0.19",
+    "opencv-python>=4.8",
+    "imageio>=2.31",
+    "humanize>=4.8",
+    "psutil>=5.9",
+    "typer>=0.12",
+    "rich>=13.7",
+    "PySide6>=6.6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-qt>=4.4",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "pyinstaller>=6.0",
+    "piexif>=1.1",
+]
+
+[project.scripts]
+photorganizer = "photorganizer.cli.main:app"
+
+[project.gui-scripts]
+photorganizer-gui = "photorganizer.gui.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/photorganizer"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "PTH", "RUF"]
+ignore = ["B008"]  # typer uses function calls in argument defaults
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B"]
+
+[tool.mypy]
+python_version = "3.11"
+packages = ["photorganizer"]
+mypy_path = "src"
+strict = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

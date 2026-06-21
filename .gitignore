@@ -2,3 +2,13 @@ venv*
 lib*
 **/__pycache__
 toberemoved.txt
+
+# Python packaging / tooling
+*.egg-info/
+build/
+dist/
+.eggs/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+*.spec

@@ -1,0 +1,112 @@
+"""Typed data models shared across the core, CLI, and GUI layers.
+
+The supported-format sets are ported verbatim from the legacy
+``photo_organizer.py.PhotoOrganizer.__init__`` so the rewrite organizes exactly the same
+files the old tool did.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+from typing import Literal
+
+# --- Supported formats (ported verbatim from the legacy organizer) -------------------
+
+IMAGE_FORMATS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".tiff", ".bmp", ".gif"})
+RAW_FORMATS: frozenset[str] = frozenset({".dng", ".raw", ".cr2", ".nef", ".arw"})
+VIDEO_FORMATS: frozenset[str] = frozenset({".mov", ".mp4", ".avi"})
+
+#: Every suffix the app will scan/organize, lower-cased and dot-prefixed.
+SUPPORTED: frozenset[str] = IMAGE_FORMATS | RAW_FORMATS | VIDEO_FORMATS
+
+
+class MediaKind(Enum):
+    """Coarse classification of a media file, derived from its suffix."""
+
+    IMAGE = "image"
+    RAW = "raw"
+    VIDEO = "video"
+
+    @classmethod
+    def from_suffix(cls, suffix: str) -> MediaKind | None:
+        """Map a file suffix (e.g. ``.JPG``) to a kind, or ``None`` if unsupported."""
+        s = suffix.lower()
+        if s in IMAGE_FORMATS:
+            return cls.IMAGE
+        if s in RAW_FORMATS:
+            return cls.RAW
+        if s in VIDEO_FORMATS:
+            return cls.VIDEO
+        return None
+
+
+class DuplicatePolicy(Enum):
+    """How the organizer resolves a destination filename collision.
+
+    Mirrors the legacy ``--duplicates`` choices.
+    """
+
+    SKIP = "skip"
+    RENAME = "rename"
+    REPLACE = "replace"
+
+
+#: Where a resolved capture date came from — useful for flagging low-confidence dates.
+DateSource = Literal["exif", "exiftool", "filesystem", "now"]
+
+#: The concrete action planned/performed for a single file.
+FileAction = Literal["copy", "move", "skip"]
+
+
+@dataclass(frozen=True, slots=True)
+class MediaFile:
+    """A discovered media file plus the cheap metadata gathered during scanning."""
+
+    path: Path
+    size: int
+    kind: MediaKind
+
+
+@dataclass(frozen=True, slots=True)
+class DateResult:
+    """The resolved capture datetime and the source it was derived from."""
+
+    taken: datetime
+    source: DateSource
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedMove:
+    """A single intended organize operation, produced by ``Organizer.plan``.
+
+    ``plan`` is pure: building a list of these touches no destination files, which makes
+    dry-run previews and tests trivial.
+    """
+
+    source: Path
+    dest: Path
+    taken: datetime
+    date_source: DateSource
+    action: FileAction
+
+
+@dataclass(slots=True)
+class OperationResult:
+    """Aggregate outcome of an execute/clean/convert run."""
+
+    processed: int = 0
+    skipped: int = 0
+    failed: int = 0
+    total_bytes: int = 0
+    duration_seconds: float = 0.0
+    failed_files: list[Path] = field(default_factory=list)
+
+    @property
+    def average_speed_bps(self) -> float:
+        """Average throughput in bytes/second (0 when duration is unknown)."""
+        if self.duration_seconds <= 0:
+            return 0.0
+        return self.total_bytes / self.duration_seconds
