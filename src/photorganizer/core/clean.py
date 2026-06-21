@@ -1,12 +1,269 @@
-"""Blur, small-image, and DNG+JPG-pair cleaners.
+"""Three cleaners ported from the legacy scripts into one cohesive module.
 
-To be implemented in prompt 05 (``05-core-clean.md``).
+Each operation has a pure *find* step (returns candidates, no side effects) and an *apply*
+step that deletes only when ``delete=True`` (default dry-run), logging every removal and
+reporting via :mod:`photorganizer.events`.
+
+- Blur: Laplacian-variance sharpness (``blur_detector.py``); score below ``threshold`` is
+  blurry. Lower threshold = more aggressive.
+- Small images: largest side below ``max_dimension`` (``small_image_cleaner.py``).
+- DNG+JPG pairs: a JPG shadowed by a same-base RAW/DNG is redundant (``dng_jpg_cleaner.py``);
+  the JPG is removed, the RAW kept.
 """
 
 from __future__ import annotations
 
 import logging
+import re
+from collections import defaultdict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+from PIL import Image
+
+from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
+from photorganizer.models import OperationResult
 
 logger = logging.getLogger(__name__)
 
-# TODO(prompt-05): implement find_/clean_ pairs for blur, small images, and dng+jpg pairs.
+_BLUR_FORMATS = {".jpg", ".jpeg", ".png", ".bmp"}
+_SMALL_FORMATS = {".jpg", ".jpeg", ".png", ".gif", ".bmp"}
+_JPG_FORMATS = {".jpg", ".jpeg"}
+_RAW_PAIR_FORMATS = {".dng"}
+
+DEFAULT_BLUR_THRESHOLD = 100.0
+DEFAULT_MAX_DIMENSION = 400
+
+# Strips a trailing duplicate suffix off IMG_<digits>_<digits> base names (ported).
+_IMG_BASE_PATTERN = re.compile(r"^(IMG_\d+_\d+)(?:_\d+)?$")
+
+
+@dataclass(slots=True)
+class BlurCandidate:
+    path: Path
+    score: float
+    size: int
+
+
+@dataclass(slots=True)
+class SmallCandidate:
+    path: Path
+    dimensions: tuple[int, int]
+    size: int
+
+
+@dataclass(slots=True)
+class PairCandidate:
+    """A redundant JPG (``jpg``) shadowed by a kept RAW sibling (``raw``)."""
+
+    jpg: Path
+    raw: Path
+    size: int
+
+
+# --- Shared deletion scaffold --------------------------------------------------------
+
+
+def _apply_deletions(
+    paths_and_sizes: Sequence[tuple[Path, int]],
+    *,
+    delete: bool,
+    reporter: ProgressReporter,
+    noun: str,
+) -> OperationResult:
+    """Delete (or preview) a sequence of ``(path, size)`` candidates."""
+    result = OperationResult()
+    total_bytes = sum(size for _, size in paths_and_sizes)
+    result.total_bytes = total_bytes
+
+    verb = "Deleting" if delete else "Would delete (dry run)"
+    log_and_report(
+        logger,
+        reporter,
+        logging.INFO,
+        f"{verb} {len(paths_and_sizes)} {noun} ({total_bytes} bytes)",
+    )
+    reporter.on_start(total_files=len(paths_and_sizes), total_bytes=total_bytes)
+
+    for path, size in paths_and_sizes:
+        if delete:
+            try:
+                path.unlink()
+                log_and_report(logger, reporter, logging.INFO, f"Deleted {path}")
+                result.processed += 1
+            except OSError as exc:
+                log_and_report(logger, reporter, logging.ERROR, f"Failed to delete {path}: {exc}")
+                result.failed += 1
+                result.failed_files.append(path)
+        else:
+            log_and_report(logger, reporter, logging.INFO, f"Would delete {path}")
+            result.processed += 1
+        reporter.on_file(path, size)
+
+    reporter.on_done(result)
+    return result
+
+
+def _iter_files(directory: Path, suffixes: set[str]) -> list[Path]:
+    out: list[Path] = []
+    for path in directory.rglob("*"):
+        try:
+            if path.is_file() and path.suffix.lower() in suffixes:
+                out.append(path)
+        except OSError as exc:
+            logger.warning("Skipping unreadable file %s: %s", path, exc)
+    return out
+
+
+def _safe_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+# --- Blur ----------------------------------------------------------------------------
+
+
+def get_blur_score(image_path: Path) -> float:
+    """Laplacian-variance sharpness score; lower = blurrier.
+
+    Returns ``inf`` for images OpenCV cannot read, so callers skip them rather than delete.
+    """
+    try:
+        img = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            raise ValueError("OpenCV failed to load image")
+        return float(cv2.Laplacian(img, cv2.CV_64F).var())
+    except Exception as exc:
+        logger.warning("Could not score %s: %s", image_path, exc)
+        return float("inf")
+
+
+def find_blurry_images(
+    directory: Path, *, threshold: float = DEFAULT_BLUR_THRESHOLD
+) -> list[BlurCandidate]:
+    """Find images whose sharpness score is below ``threshold`` (blurriest first)."""
+    candidates: list[BlurCandidate] = []
+    for path in _iter_files(directory, _BLUR_FORMATS):
+        score = get_blur_score(path)
+        if score == float("inf"):
+            continue
+        if score < threshold:
+            candidates.append(BlurCandidate(path=path, score=score, size=_safe_size(path)))
+    candidates.sort(key=lambda c: c.score)
+    return candidates
+
+
+def clean_blurry_images(
+    directory: Path,
+    *,
+    threshold: float = DEFAULT_BLUR_THRESHOLD,
+    delete: bool = False,
+    reporter: ProgressReporter = NULL_REPORTER,
+) -> OperationResult:
+    candidates = find_blurry_images(directory, threshold=threshold)
+    return _apply_deletions(
+        [(c.path, c.size) for c in candidates],
+        delete=delete,
+        reporter=reporter,
+        noun="blurry image(s)",
+    )
+
+
+# --- Small images --------------------------------------------------------------------
+
+
+def get_image_dimensions(file_path: Path) -> tuple[int, int]:
+    """Return ``(width, height)``; ``(0, 0)`` if the image can't be read."""
+    try:
+        with Image.open(file_path) as img:
+            return img.size
+    except Exception as exc:
+        logger.warning("Could not read dimensions of %s: %s", file_path, exc)
+        return (0, 0)
+
+
+def find_small_images(
+    directory: Path, *, max_dimension: int = DEFAULT_MAX_DIMENSION
+) -> list[SmallCandidate]:
+    """Find images whose largest side is ``<= max_dimension``."""
+    candidates: list[SmallCandidate] = []
+    for path in _iter_files(directory, _SMALL_FORMATS):
+        width, height = get_image_dimensions(path)
+        if (width, height) == (0, 0):
+            continue
+        if width <= max_dimension and height <= max_dimension:
+            candidates.append(
+                SmallCandidate(path=path, dimensions=(width, height), size=_safe_size(path))
+            )
+    return candidates
+
+
+def clean_small_images(
+    directory: Path,
+    *,
+    max_dimension: int = DEFAULT_MAX_DIMENSION,
+    delete: bool = False,
+    reporter: ProgressReporter = NULL_REPORTER,
+) -> OperationResult:
+    candidates = find_small_images(directory, max_dimension=max_dimension)
+    return _apply_deletions(
+        [(c.path, c.size) for c in candidates],
+        delete=delete,
+        reporter=reporter,
+        noun="small image(s)",
+    )
+
+
+# --- DNG + JPG pairs -----------------------------------------------------------------
+
+
+def _pair_base_name(filename: str) -> str:
+    """Base name for pairing: drop the extension and any ``_N`` duplicate suffix."""
+    base = filename.rsplit(".", 1)[0]
+    match = _IMG_BASE_PATTERN.match(base)
+    return match.group(1) if match else base
+
+
+def find_dng_jpg_pairs(directory: Path) -> list[PairCandidate]:
+    """Find JPGs shadowed by a same-base RAW/DNG sibling (the JPG is redundant)."""
+    by_base: dict[str, list[Path]] = defaultdict(list)
+    for path in _iter_files(directory, _JPG_FORMATS | _RAW_PAIR_FORMATS):
+        by_base[_pair_base_name(path.name)].append(path)
+
+    pairs: list[PairCandidate] = []
+    for files in by_base.values():
+        raws = [f for f in files if f.suffix.lower() in _RAW_PAIR_FORMATS]
+        jpgs = [f for f in files if f.suffix.lower() in _JPG_FORMATS]
+        if not raws or not jpgs:
+            continue
+        raw = raws[0]  # keep the RAW; every shadowed JPG of this base is redundant
+        for jpg in jpgs:
+            pairs.append(PairCandidate(jpg=jpg, raw=raw, size=_safe_size(jpg)))
+    return pairs
+
+
+def clean_dng_jpg_pairs(
+    directory: Path,
+    *,
+    delete: bool = False,
+    reporter: ProgressReporter = NULL_REPORTER,
+) -> OperationResult:
+    pairs = find_dng_jpg_pairs(directory)
+    return _apply_deletions(
+        [(p.jpg, p.size) for p in pairs],
+        delete=delete,
+        reporter=reporter,
+        noun="redundant JPG(s) paired with RAW",
+    )
+
+
+# Convenience: a registry the CLI/GUI can iterate over.
+CLEANERS: dict[str, Callable[..., OperationResult]] = {
+    "blur": clean_blurry_images,
+    "small": clean_small_images,
+    "pairs": clean_dng_jpg_pairs,
+}
