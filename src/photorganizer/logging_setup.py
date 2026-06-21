@@ -1,31 +1,67 @@
 """Central logging configuration — the single logging entry point for the whole app.
 
-This module is the structural fix for the legacy "logs don't appear" bug. The old GUI
-captured ``sys.stdout`` from background threads, which raced and dropped output. Here we
-standardise on the ``logging`` module: every layer logs through ``logging.getLogger`` and
-each frontend attaches its own handler(s) via :func:`configure_logging`.
+This module is the structural fix for the legacy "logs don't appear" bug *and* the home of
+the two-tier logging policy:
+
+- **Raw logs go to a file.** Every record (DEBUG and up) is written to a rotating log file
+  with gzip compaction of rotated segments and a bounded retention count. This is the full
+  diagnostic trail.
+- **Frontends see only useful messages.** Display handlers attached via ``extra_handlers``
+  (e.g. the GUI's Qt log panel) are automatically filtered by :class:`UserMessageFilter` so
+  they receive only messages explicitly surfaced for the user (marked by
+  :func:`photorganizer.events.log_and_report`) plus warnings and errors — never the full
+  firehose of INFO/DEBUG diagnostics.
 
 Rules enforced by convention across the codebase:
 
 - No module produces user-facing output with ``print`` — it logs instead.
 - ``core`` only logs; it never configures logging or attaches handlers.
-- The CLI configures logging with a :class:`rich.logging.RichHandler`.
-- The GUI passes its own Qt log handler via ``extra_handlers`` (see ``gui/log_bus.py``).
+- The CLI configures logging with a :class:`rich.logging.RichHandler` (uncurated — a
+  terminal user asked for the command and can see everything at the chosen level).
+- The GUI passes its Qt log handler via ``extra_handlers`` (curated by default).
 """
 
 from __future__ import annotations
 
+import gzip
 import logging
+import logging.handlers
+import os
+import shutil
 from collections.abc import Iterable
+from pathlib import Path
 
 #: Name of the root logger for the whole package. Every module uses a child of this.
 ROOT_LOGGER_NAME = "photorganizer"
 
-_DEFAULT_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
-_DEFAULT_DATEFMT = "%H:%M:%S"
+#: LogRecord attribute set by :func:`photorganizer.events.log_and_report` to mark a message
+#: as worth surfacing to the user (as opposed to a routine diagnostic).
+USER_MESSAGE_ATTR = "photorganizer_user"
+
+_DISPLAY_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
+_DISPLAY_DATEFMT = "%H:%M:%S"
+_FILE_FORMAT = "%(asctime)s %(levelname)-7s [%(process)d] %(name)s: %(message)s"
+
+# Rotating-file defaults: ~1 MB per segment, keep 5 compacted older segments.
+_FILE_MAX_BYTES = 1_000_000
+_FILE_BACKUP_COUNT = 5
 
 # Marker so repeated calls don't stack duplicate handlers on the root logger.
 _CONFIGURED_HANDLERS: set[int] = set()
+_FILE_HANDLER_ATTACHED = False
+
+
+class UserMessageFilter(logging.Filter):
+    """Pass only records worth showing a frontend user.
+
+    A record passes if it was explicitly marked user-facing (see
+    :func:`photorganizer.events.log_and_report`) or if it is a warning/error. Routine INFO
+    and DEBUG diagnostics are dropped so the app's log panel stays signal, not noise — the
+    full detail still goes to the log file.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return getattr(record, USER_MESSAGE_ATTR, False) or record.levelno >= logging.WARNING
 
 
 def get_logger(name: str | None = None) -> logging.Logger:
@@ -40,57 +76,126 @@ def get_logger(name: str | None = None) -> logging.Logger:
     return logging.getLogger(f"{ROOT_LOGGER_NAME}.{name}")
 
 
+def default_log_dir() -> Path:
+    """Resolve the directory for log files.
+
+    Honors ``PHOTORGANIZER_LOG_DIR`` if set (used by tests to stay hermetic), otherwise uses
+    a per-user state directory: ``%LOCALAPPDATA%`` on Windows, ``$XDG_STATE_HOME`` or
+    ``~/.local/state`` elsewhere.
+    """
+    env = os.environ.get("PHOTORGANIZER_LOG_DIR")
+    if env:
+        return Path(env)
+    if os.name == "nt":
+        win_base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        return win_base / "photorganizer" / "logs"
+    xdg = os.environ.get("XDG_STATE_HOME")
+    posix_base = Path(xdg) if xdg else Path.home() / ".local" / "state"
+    return posix_base / "photorganizer" / "logs"
+
+
+def _gzip_rotator(source: str, dest: str) -> None:
+    """Compact a rotated log segment with gzip, then remove the uncompressed source."""
+    with Path(source).open("rb") as sf, gzip.open(dest, "wb") as df:
+        shutil.copyfileobj(sf, df)
+    Path(source).unlink(missing_ok=True)
+
+
+def _make_file_handler(log_dir: Path) -> logging.handlers.RotatingFileHandler:
+    """Build the rotating, gzip-compacted, retention-bounded file handler (captures DEBUG+)."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(
+        log_dir / "photorganizer.log",
+        maxBytes=_FILE_MAX_BYTES,
+        backupCount=_FILE_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(logging.Formatter(_FILE_FORMAT))
+    handler.rotator = _gzip_rotator
+    handler.namer = lambda name: name + ".gz"
+    return handler
+
+
 def configure_logging(
     level: int = logging.INFO,
     *,
     rich: bool = False,
     extra_handlers: Iterable[logging.Handler] | None = None,
+    file_logging: bool = False,
+    log_dir: Path | None = None,
+    curate_extra_handlers: bool = True,
 ) -> logging.Logger:
     """Configure the package root logger idempotently and return it.
 
     Parameters
     ----------
     level:
-        Minimum level for the package root logger.
+        Minimum level for the package root logger. The file handler always captures DEBUG.
     rich:
-        When ``True`` attach a :class:`rich.logging.RichHandler` for pretty CLI output.
-        Imported lazily so the GUI/core don't pay for rich unless asked.
+        Attach a :class:`rich.logging.RichHandler` for pretty CLI output (uncurated).
     extra_handlers:
-        Additional handlers to attach (e.g. the GUI's Qt log handler). Each handler is
-        attached at most once across repeated calls, so calling this from both a frontend
-        and a test never produces duplicate log lines.
+        Additional display handlers (e.g. the GUI's Qt log handler). Attached at most once
+        across repeated calls.
+    file_logging:
+        When ``True`` (or ``log_dir`` is given), attach the rotating file handler so the full
+        raw log trail is persisted. Frontends should enable this; bare/test callers leave it
+        off to avoid writing files.
+    log_dir:
+        Override the log directory; defaults to :func:`default_log_dir`.
+    curate_extra_handlers:
+        When ``True`` (default), attach :class:`UserMessageFilter` to each handler in
+        ``extra_handlers`` so frontends see only user-facing + warning/error records, not the
+        full diagnostic stream. The file handler and the rich CLI handler are never curated.
 
     The package root logger has ``propagate = False`` so application logs do not leak into
     the Python root logger / library configuration.
     """
+    global _FILE_HANDLER_ATTACHED
+
     logger = logging.getLogger(ROOT_LOGGER_NAME)
-    logger.setLevel(level)
+    logger.setLevel(min(level, logging.DEBUG) if (file_logging or log_dir) else level)
     logger.propagate = False
 
-    handlers: list[logging.Handler] = []
+    display_formatter = logging.Formatter(_DISPLAY_FORMAT, datefmt=_DISPLAY_DATEFMT)
 
+    # --- Rotating file handler (full raw log), attached at most once. -----------------
+    if (file_logging or log_dir is not None) and not _FILE_HANDLER_ATTACHED:
+        file_handler = _make_file_handler(log_dir or default_log_dir())
+        logger.addHandler(file_handler)
+        _FILE_HANDLER_ATTACHED = True
+
+    # --- Display handlers. ------------------------------------------------------------
+    display_handlers: list[logging.Handler] = []
     if rich:
         from rich.logging import RichHandler
 
-        handlers.append(
+        display_handlers.append(
             RichHandler(rich_tracebacks=True, show_path=False, omit_repeated_times=False)
         )
 
-    if extra_handlers:
-        handlers.extend(extra_handlers)
+    curated_handlers: list[logging.Handler] = list(extra_handlers or [])
 
-    # If nothing was requested and the logger has no handlers yet, fall back to a plain
-    # stream handler so records are not silently dropped (and to satisfy "no print").
-    if not handlers and not logger.handlers:
-        handlers.append(logging.StreamHandler())
+    # If nothing requested and the logger still has no handlers, add a plain stream handler
+    # so records are not silently dropped (and to satisfy "no print").
+    if not display_handlers and not curated_handlers and not logger.handlers:
+        display_handlers.append(logging.StreamHandler())
 
-    formatter = logging.Formatter(_DEFAULT_FORMAT, datefmt=_DEFAULT_DATEFMT)
-    for handler in handlers:
+    for handler in display_handlers:
         if id(handler) in _CONFIGURED_HANDLERS:
             continue
-        # RichHandler brings its own formatting; only format the plain ones.
         if not _is_rich_handler(handler):
-            handler.setFormatter(formatter)
+            handler.setFormatter(display_formatter)
+        logger.addHandler(handler)
+        _CONFIGURED_HANDLERS.add(id(handler))
+
+    for handler in curated_handlers:
+        if id(handler) in _CONFIGURED_HANDLERS:
+            continue
+        if handler.formatter is None:
+            handler.setFormatter(display_formatter)
+        if curate_extra_handlers:
+            handler.addFilter(UserMessageFilter())
         logger.addHandler(handler)
         _CONFIGURED_HANDLERS.add(id(handler))
 
@@ -98,8 +203,23 @@ def configure_logging(
 
 
 def set_level(level: int) -> None:
-    """Adjust the package root log level live (used by the GUI Settings view)."""
-    logging.getLogger(ROOT_LOGGER_NAME).setLevel(level)
+    """Adjust the package root log level live (used by the GUI Settings view).
+
+    Never raises the level above DEBUG when a file handler is attached, so the raw file trail
+    stays complete regardless of what the display level is set to.
+    """
+    logger = logging.getLogger(ROOT_LOGGER_NAME)
+    logger.setLevel(min(level, logging.DEBUG) if _FILE_HANDLER_ATTACHED else level)
+
+
+def _reset_for_tests() -> None:
+    """Detach all handlers and clear bookkeeping (test helper only)."""
+    global _FILE_HANDLER_ATTACHED
+    logger = logging.getLogger(ROOT_LOGGER_NAME)
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+    _CONFIGURED_HANDLERS.clear()
+    _FILE_HANDLER_ATTACHED = False
 
 
 def _is_rich_handler(handler: logging.Handler) -> bool:

@@ -36,9 +36,13 @@ def _root(
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable DEBUG logging."),
     quiet: bool = typer.Option(False, "--quiet", "-q", help="Only show warnings/errors."),
 ) -> None:
-    """Configure logging once for every invocation."""
+    """Configure logging once for every invocation.
+
+    The terminal handler (rich) shows everything at the chosen level; the full raw trail is
+    also persisted to the rotating log file.
+    """
     level = logging.DEBUG if verbose else logging.WARNING if quiet else logging.INFO
-    configure_logging(level=level, rich=True)
+    configure_logging(level=level, rich=True, file_logging=True)
 
 
 def _require_dir(path: Path) -> None:

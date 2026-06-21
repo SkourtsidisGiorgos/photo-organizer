@@ -103,6 +103,10 @@ def log_and_report(
 
     Core code uses this when a message is worth both persisting (logs) and surfacing as
     live progress (reporter), keeping the two in sync without ``print``.
+
+    The log record is tagged as user-facing (``photorganizer_user`` extra) so that frontend
+    display handlers — which filter out routine diagnostics — still show it. Plain
+    ``logger.*`` calls elsewhere are not tagged and therefore land only in the log file.
     """
-    logger.log(level, message)
+    logger.log(level, message, extra={"photorganizer_user": True})
     reporter.on_log(level, message)
