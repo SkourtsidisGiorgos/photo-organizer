@@ -1,4 +1,5 @@
 venv*
+.venv*
 lib*
 **/__pycache__
 toberemoved.txt
