@@ -300,10 +300,24 @@ def main() -> int:
     window = build_main_window(handler)
     assert isinstance(window, MainWindow)
 
+    from .views.clean import CleanView
+    from .views.convert import ConvertView
     from .views.organize import OrganizeView
+    from .views.settings import SettingsStore, SettingsView
+
+    store = SettingsStore()
 
     organize = OrganizeView(window)
     window.replace_view("Organize", organize.widget)
+
+    clean = CleanView(window, store)
+    window.replace_view("Clean", clean.widget)
+
+    convert = ConvertView(window, store)
+    window.replace_view("Convert", convert.widget)
+
+    settings = SettingsView(window, store)
+    window.replace_view("Settings", settings.widget)
 
     window.window.show()
 
