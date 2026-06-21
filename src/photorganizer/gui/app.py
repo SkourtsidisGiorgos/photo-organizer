@@ -234,6 +234,25 @@ class MainWindow:
         assert isinstance(widget, QWidget)
         self.stack.addWidget(widget)
 
+    def replace_view(self, section: str, widget: object) -> None:
+        """Swap the placeholder for ``section`` (e.g. ``"Organize"``) with a real view.
+
+        Used by prompts 09-10 to slot a built view into the navigation stack in place of its
+        placeholder, preserving the section's sidebar position and the placeholders of the
+        other sections.
+        """
+        from PySide6.QtWidgets import QWidget
+
+        assert isinstance(widget, QWidget)
+        index = _SECTIONS.index(section)
+        old = self.stack.widget(index)
+        self.stack.insertWidget(index, widget)
+        if old is not None:
+            self.stack.removeWidget(old)
+            old.deleteLater()
+        # Keep the current selection coherent after the swap.
+        self.nav.setCurrentRow(self.stack.currentIndex())
+
     def set_progress(self, value: int, maximum: int = 100) -> None:
         """Update the status-bar progress bar (call from the main thread / a slot)."""
         self.progress.setRange(0, max(maximum, 1))
@@ -280,6 +299,12 @@ def main() -> int:
 
     window = build_main_window(handler)
     assert isinstance(window, MainWindow)
+
+    from .views.organize import OrganizeView
+
+    organize = OrganizeView(window)
+    window.replace_view("Organize", organize.widget)
+
     window.window.show()
 
     logger.info("Photo Organizer started.")

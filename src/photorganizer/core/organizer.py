@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import shutil
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import humanize
@@ -139,12 +140,21 @@ class Organizer:
     # --- Execution -------------------------------------------------------------------
 
     def execute(
-        self, plan: list[PlannedMove] | None = None, reporter: ProgressReporter = NULL_REPORTER
+        self,
+        plan: list[PlannedMove] | None = None,
+        reporter: ProgressReporter = NULL_REPORTER,
+        *,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> OperationResult:
         """Perform a plan (or compute one first), reporting progress.
 
         Honors ``dry_run`` (no filesystem writes). Verifies the destination free space
         before starting and raises :class:`DiskSpaceError` if insufficient.
+
+        ``should_cancel`` is an optional cooperative-cancellation predicate polled before
+        each file; when it returns ``True`` the per-file loop stops early and the partial
+        :class:`OperationResult` gathered so far is returned. Leaving it ``None`` preserves
+        the historical, non-cancellable behavior.
         """
         if plan is None:
             plan = self.plan()
@@ -166,6 +176,11 @@ class Organizer:
 
         start = time.time()
         for move in plan:
+            if should_cancel is not None and should_cancel():
+                log_and_report(
+                    logger, reporter, logging.WARNING, "Cancelled; stopping after current batch."
+                )
+                break
             size = self._safe_size(move.source)
             if self._process(move, reporter):
                 if move.action == "skip":
