@@ -67,9 +67,9 @@ def test_worker_runs_and_finishes(qtbot) -> None:
     worker = Worker(job, reporter)
 
     results: list[OperationResult] = []
-    reporter.finished.connect(results.append)
+    worker.finished.connect(results.append)
 
-    with qtbot.waitSignal(reporter.finished, timeout=2000):
+    with qtbot.waitSignal(worker.finished, timeout=2000):
         worker.start()
 
     worker.wait(2000)
@@ -94,9 +94,9 @@ def test_worker_cancellation(qtbot) -> None:
 
     worker = Worker(long_job, reporter)
     results: list[OperationResult] = []
-    reporter.finished.connect(results.append)
+    worker.finished.connect(results.append)
 
-    with qtbot.waitSignal(reporter.finished, timeout=2000):
+    with qtbot.waitSignal(worker.finished, timeout=2000):
         worker.start()
         worker.cancel()
 

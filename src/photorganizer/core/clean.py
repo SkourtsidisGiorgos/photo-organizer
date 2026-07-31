@@ -23,6 +23,7 @@ from pathlib import Path
 import cv2
 from PIL import Image
 
+from photorganizer.core import trash
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
 from photorganizer.models import OperationResult
 
@@ -67,13 +68,20 @@ class PairCandidate:
 
 
 def _apply_deletions(
+    root: Path,
+    kind: str,
     paths_and_sizes: Sequence[tuple[Path, int]],
     *,
     delete: bool,
     reporter: ProgressReporter,
     noun: str,
 ) -> OperationResult:
-    """Delete (or preview) a sequence of ``(path, size)`` candidates."""
+    """Delete (or preview) a sequence of ``(path, size)`` candidates.
+
+    Deletion never unlinks directly: matching files are moved into the managed trash
+    (:mod:`photorganizer.core.trash`) as one operation under ``root``, so a bad run stays
+    recoverable via ``undo``.
+    """
     result = OperationResult()
     total_bytes = sum(size for _, size in paths_and_sizes)
     result.total_bytes = total_bytes
@@ -87,20 +95,31 @@ def _apply_deletions(
     )
     reporter.on_start(total_files=len(paths_and_sizes), total_bytes=total_bytes)
 
-    for path, size in paths_and_sizes:
-        if delete:
-            try:
-                path.unlink()
-                log_and_report(logger, reporter, logging.INFO, f"Deleted {path}")
-                result.processed += 1
-            except OSError as exc:
-                log_and_report(logger, reporter, logging.ERROR, f"Failed to delete {path}: {exc}")
-                result.failed += 1
-                result.failed_files.append(path)
-        else:
+    if not delete:
+        for path, size in paths_and_sizes:
             log_and_report(logger, reporter, logging.INFO, f"Would delete {path}")
             result.processed += 1
-        reporter.on_file(path, size)
+            reporter.on_file(path, size)
+    elif paths_and_sizes:
+        manifest = trash.trash(root, kind, [path for path, _ in paths_and_sizes], reporter=reporter)
+        trashed = {tf.original_path for tf in manifest.files if tf.status == "trashed"}
+        for path, size in paths_and_sizes:
+            if path in trashed:
+                log_and_report(logger, reporter, logging.INFO, f"Moved to trash: {path}")
+                result.processed += 1
+            else:
+                log_and_report(logger, reporter, logging.ERROR, f"Failed to trash {path}")
+                result.failed += 1
+                result.failed_files.append(path)
+            reporter.on_file(path, size)
+        result.operation_id = manifest.operation_id
+        log_and_report(
+            logger,
+            reporter,
+            logging.INFO,
+            f"Trash operation {manifest.operation_id} — undo with "
+            f"'photorganizer undo {root} {manifest.operation_id}'",
+        )
 
     reporter.on_done(result)
     return result
@@ -109,6 +128,8 @@ def _apply_deletions(
 def _iter_files(directory: Path, suffixes: set[str]) -> list[Path]:
     out: list[Path] = []
     for path in directory.rglob("*"):
+        if path.is_relative_to(directory / ".photorganizer"):
+            continue
         try:
             if path.is_file() and path.suffix.lower() in suffixes:
                 out.append(path)
@@ -166,6 +187,8 @@ def clean_blurry_images(
 ) -> OperationResult:
     candidates = find_blurry_images(directory, threshold=threshold)
     return _apply_deletions(
+        directory,
+        "clean-blur",
         [(c.path, c.size) for c in candidates],
         delete=delete,
         reporter=reporter,
@@ -211,6 +234,8 @@ def clean_small_images(
 ) -> OperationResult:
     candidates = find_small_images(directory, max_dimension=max_dimension)
     return _apply_deletions(
+        directory,
+        "clean-small",
         [(c.path, c.size) for c in candidates],
         delete=delete,
         reporter=reporter,
@@ -254,6 +279,8 @@ def clean_dng_jpg_pairs(
 ) -> OperationResult:
     pairs = find_dng_jpg_pairs(directory)
     return _apply_deletions(
+        directory,
+        "clean-pairs",
         [(p.jpg, p.size) for p in pairs],
         delete=delete,
         reporter=reporter,

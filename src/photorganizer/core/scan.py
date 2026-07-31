@@ -21,8 +21,13 @@ def scan(root: Path) -> Iterator[MediaFile]:
 
     Files with an unsupported suffix are ignored. Entries that cannot be stat-ed (e.g.
     permission errors, broken symlinks) are skipped with a warning.
+
+    The ``.photorganizer/`` directory (where the index and state live) is excluded.
     """
     for path in root.rglob("*"):
+        # Exclude the app's own state directory
+        if path.is_relative_to(root / ".photorganizer"):
+            continue
         kind = MediaKind.from_suffix(path.suffix)
         if kind is None:
             continue

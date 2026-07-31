@@ -19,15 +19,20 @@ import hashlib
 import logging
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime
 from os import cpu_count
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
+from PIL import Image
+
+from photorganizer.core import trash
+from photorganizer.core.dates import resolve_taken_date
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
-from photorganizer.models import OperationResult
+from photorganizer.models import IMAGE_FORMATS, RAW_FORMATS, DateSource, OperationResult
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +99,114 @@ class DuplicateGroup:
         return sum(d.size for d in self.duplicates)
 
 
+@dataclass(slots=True)
+class MemberInfo:
+    """One duplicate-group member enriched with the metadata the review UI displays.
+
+    ``dimensions`` is ``None`` when it cannot be determined cheaply (video, or a
+    corrupt/unreadable image) — the review UI is expected to show that gracefully rather
+    than treat it as an error (see prompt 06's "EXIF-stripped copies" edge case).
+    """
+
+    path: Path
+    size: int
+    dimensions: tuple[int, int] | None
+    taken: datetime
+    date_source: DateSource
+
+
+@dataclass(slots=True)
+class ReviewGroup:
+    """A :class:`DuplicateGroup` enriched for interactive review.
+
+    ``members`` holds every file in the group (the automatic keeper first, then its
+    duplicates — the same order :meth:`Dedupe.find` already produces). ``suggested_keeper``
+    is the index of the automatic keep-rule's choice (always ``0`` today, kept as an index
+    rather than a hardcoded assumption so a smarter suggestion rule can change it later
+    without touching every caller). This dataclass is immutable review *data*; which member
+    the user actually wants to keep lives in a separate, mutable :class:`GroupSelection` so
+    re-reviewing never mutates the plan that produced it.
+    """
+
+    members: list[MemberInfo]
+    suggested_keeper: int
+    confidence: float
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(m.size for m in self.members)
+
+
+@dataclass(slots=True)
+class GroupSelection:
+    """Which member indices of a :class:`ReviewGroup` the user has chosen to keep.
+
+    An empty ``kept`` means *keep every member* — per prompt 06's edge case, a user who
+    unchecks every checkbox in a group is read as "don't touch this group" (skipped
+    entirely), never as "delete everything in this group".
+    """
+
+    kept: set[int] = field(default_factory=set)
+
+    @classmethod
+    def default_for(cls, group: ReviewGroup) -> GroupSelection:
+        """The initial selection: only the suggested keeper is kept."""
+        return cls(kept={group.suggested_keeper})
+
+    @classmethod
+    def keeping_only(cls, index: int) -> GroupSelection:
+        """A selection that keeps exactly one member (used by the bulk "keep X" pickers)."""
+        return cls(kept={index})
+
+    def to_delete(self, group: ReviewGroup) -> list[MemberInfo]:
+        """The members of ``group`` this selection would move to trash."""
+        if not self.kept:
+            return []
+        return [m for i, m in enumerate(group.members) if i not in self.kept]
+
+
+#: Named bulk "keep X everywhere" pickers a review UI offers (see :func:`choose_keeper`).
+BulkStrategy = Literal["suggested", "newest", "oldest", "largest"]
+
+
+def choose_keeper(group: ReviewGroup, strategy: BulkStrategy) -> int:
+    """The member index a bulk "keep X everywhere" strategy would pick for one group.
+
+    Pure and Qt-free so both the GUI review view and (potentially) other frontends share
+    one definition of what "newest"/"oldest"/"largest" mean.
+    """
+    if strategy == "newest":
+        return max(range(len(group.members)), key=lambda i: group.members[i].taken)
+    if strategy == "oldest":
+        return min(range(len(group.members)), key=lambda i: group.members[i].taken)
+    if strategy == "largest":
+        return max(range(len(group.members)), key=lambda i: group.members[i].size)
+    return group.suggested_keeper
+
+
+def _member_dimensions(path: Path) -> tuple[int, int] | None:
+    """Best-effort ``(width, height)`` without a full RAW decode; ``None`` if unavailable.
+
+    Raster images are read with Pillow (cheap: header-only for most formats). RAW files use
+    ``rawpy``'s ``sizes`` property, which reads just the header — never a full demosaic.
+    Anything else (video, corrupt files) returns ``None`` rather than raising.
+    """
+    suffix = path.suffix.lower()
+    try:
+        if suffix in IMAGE_FORMATS:
+            with Image.open(path) as img:
+                return img.size
+        if suffix in RAW_FORMATS:
+            import rawpy
+
+            with rawpy.imread(str(path)) as raw:
+                sizes = raw.sizes
+                return (sizes.width, sizes.height)
+    except Exception as exc:  # any decode error just means "no dimensions available"
+        logger.debug("Could not read dimensions for %s: %s", path, exc)
+    return None
+
+
 def _parse_base_and_sequence(filename: str) -> tuple[str, int]:
     """Return ``(base_name, sequence)`` for ``filename`` (ported regexes)."""
     for pattern in _SEQUENCE_PATTERNS:
@@ -134,6 +247,8 @@ class Dedupe:
     def _scan(self) -> list[FileInfo]:
         files: list[FileInfo] = []
         for path in self.directory.rglob("*"):
+            if path.is_relative_to(self.directory / ".photorganizer"):
+                continue
             try:
                 if not path.is_file() or path.is_symlink():
                     continue
@@ -290,6 +405,34 @@ class Dedupe:
                     )
         return groups
 
+    def enrich(self, groups: list[DuplicateGroup]) -> list[ReviewGroup]:
+        """Attach per-member display metadata to already-found groups. Touches no files.
+
+        This is the second half of the "plan" side of interactive review (:meth:`find` is
+        the first): a frontend calls this once it has groups it wants to show a human, and
+        gets back everything the review UI needs — size, dimensions, taken date/source —
+        without executing anything. Reads (stat, EXIF, header-only RAW sizing) only; no file
+        is moved, renamed, or deleted.
+        """
+        review: list[ReviewGroup] = []
+        for group in groups:
+            members = [self._member_info(f) for f in (group.keep, *group.duplicates)]
+            review.append(
+                ReviewGroup(members=members, suggested_keeper=0, confidence=group.confidence)
+            )
+        return review
+
+    @staticmethod
+    def _member_info(f: FileInfo) -> MemberInfo:
+        date_result = resolve_taken_date(f.path)
+        return MemberInfo(
+            path=f.path,
+            size=f.size,
+            dimensions=_member_dimensions(f.path),
+            taken=date_result.taken,
+            date_source=date_result.source,
+        )
+
     def apply(
         self,
         groups: list[DuplicateGroup],
@@ -297,10 +440,12 @@ class Dedupe:
         delete: bool = False,
         reporter: ProgressReporter = NULL_REPORTER,
     ) -> OperationResult:
-        """Report (and, when ``delete`` is True, remove) the duplicates in ``groups``.
+        """Report (and, when ``delete`` is True, move to trash) the duplicates in ``groups``.
 
-        Deletion is irreversible, so it only happens when ``delete=True`` is passed
-        explicitly; every removal is logged at INFO. Each group's keeper is never touched.
+        Deletion only happens when ``delete=True`` is passed explicitly, and even then
+        nothing is unlinked directly: every duplicate in the batch is moved into the
+        managed trash (:mod:`photorganizer.core.trash`) as one operation, so a bad run is
+        always recoverable via ``undo``. Each group's keeper is never touched.
         """
         result = OperationResult()
         total_dupes = sum(len(g.duplicates) for g in groups)
@@ -317,6 +462,7 @@ class Dedupe:
         )
         reporter.on_start(total_files=total_dupes, total_bytes=reclaimable)
 
+        all_dupes: list[FileInfo] = []
         for group in groups:
             logger.info(
                 "Group keep=%s (confidence %.0f%%): %d duplicate(s)",
@@ -324,25 +470,116 @@ class Dedupe:
                 group.confidence * 100,
                 len(group.duplicates),
             )
-            for dup in group.duplicates:
-                if delete:
-                    try:
-                        dup.path.unlink()
-                        log_and_report(logger, reporter, logging.INFO, f"Deleted {dup.path}")
-                        result.processed += 1
-                    except OSError as exc:
-                        log_and_report(
-                            logger,
-                            reporter,
-                            logging.ERROR,
-                            f"Failed to delete {dup.path}: {exc}",
-                        )
-                        result.failed += 1
-                        result.failed_files.append(dup.path)
-                else:
+            all_dupes.extend(group.duplicates)
+            if not delete:
+                for dup in group.duplicates:
                     log_and_report(logger, reporter, logging.INFO, f"Would delete {dup.path}")
                     result.processed += 1
-                reporter.on_file(dup.path, dup.size)
+                    reporter.on_file(dup.path, dup.size)
+
+        if delete and all_dupes:
+            manifest = trash.trash(
+                self.directory,
+                "dedupe",
+                [dup.path for dup in all_dupes],
+                reporter=reporter,
+            )
+            trashed = {tf.original_path for tf in manifest.files if tf.status == "trashed"}
+            for dup in all_dupes:
+                if dup.path in trashed:
+                    log_and_report(
+                        logger, reporter, logging.INFO, f"Moved to trash: {dup.path}"
+                    )
+                    result.processed += 1
+                else:
+                    log_and_report(
+                        logger, reporter, logging.ERROR, f"Failed to trash {dup.path}"
+                    )
+                    result.failed += 1
+                    result.failed_files.append(dup.path)
+            result.operation_id = manifest.operation_id
+            log_and_report(
+                logger,
+                reporter,
+                logging.INFO,
+                f"Trash operation {manifest.operation_id} — undo with "
+                f"'photorganizer undo {self.directory} {manifest.operation_id}'",
+            )
 
         reporter.on_done(result)
         return result
+
+
+# --- Interactive review execution ---------------------------------------------------
+
+
+def apply_review(
+    root: Path,
+    groups: Sequence[ReviewGroup],
+    selections: Sequence[GroupSelection],
+    *,
+    delete: bool = True,
+    reporter: ProgressReporter = NULL_REPORTER,
+) -> OperationResult:
+    """Execute a human-reviewed duplicate cleanup: the "execute" half of interactive review.
+
+    ``selections[i]`` is the user's decision for ``groups[i]`` (see :meth:`Dedupe.enrich` for
+    how groups are built). Exactly the members :meth:`GroupSelection.to_delete` reports are
+    moved to trash — a group whose selection keeps everything (including the "user deselected
+    every member" edge case, where an empty ``kept`` means "keep all") contributes nothing.
+    Like :meth:`Dedupe.apply`, deletion always goes through :mod:`photorganizer.core.trash`
+    as a single operation, so the whole batch is undoable with one call.
+    """
+    if len(groups) != len(selections):
+        raise ValueError("groups and selections must be the same length")
+
+    to_delete: list[MemberInfo] = []
+    for group, selection in zip(groups, selections, strict=True):
+        to_delete.extend(selection.to_delete(group))
+
+    result = OperationResult()
+    total_bytes = sum(m.size for m in to_delete)
+    result.total_bytes = total_bytes
+
+    verb = "Deleting" if delete else "Would delete (dry run)"
+    log_and_report(
+        logger,
+        reporter,
+        logging.INFO,
+        f"{verb} {len(to_delete)} reviewed duplicate file(s) across {len(groups)} group(s), "
+        f"reclaiming up to {total_bytes} bytes",
+    )
+    reporter.on_start(total_files=len(to_delete), total_bytes=total_bytes)
+
+    if not delete:
+        for member in to_delete:
+            log_and_report(logger, reporter, logging.INFO, f"Would delete {member.path}")
+            result.processed += 1
+            reporter.on_file(member.path, member.size)
+        reporter.on_done(result)
+        return result
+
+    if to_delete:
+        manifest = trash.trash(
+            root, "dedupe-review", [m.path for m in to_delete], reporter=reporter
+        )
+        trashed = {tf.original_path for tf in manifest.files if tf.status == "trashed"}
+        for member in to_delete:
+            if member.path in trashed:
+                log_and_report(logger, reporter, logging.INFO, f"Moved to trash: {member.path}")
+                result.processed += 1
+            else:
+                log_and_report(logger, reporter, logging.ERROR, f"Failed to trash {member.path}")
+                result.failed += 1
+                result.failed_files.append(member.path)
+        result.operation_id = manifest.operation_id
+        log_and_report(
+            logger,
+            reporter,
+            logging.INFO,
+            f"Trash operation {manifest.operation_id} — undo with "
+            f"'photorganizer undo {root} {manifest.operation_id}'",
+        )
+
+    reporter.on_done(result)
+    return result

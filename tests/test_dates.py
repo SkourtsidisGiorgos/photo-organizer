@@ -115,6 +115,7 @@ def test_exiftool_missing_path(
     assert result.taken == mtime
 
 
+@pytest.mark.exiftool_test
 def test_exiftool_probed_once(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = {"n": 0}
 

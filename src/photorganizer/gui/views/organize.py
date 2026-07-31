@@ -1,14 +1,20 @@
-"""Organize view — pick source/dest, preview the YEAR/MM plan, run it (prompt 09).
+"""Organize view — pick source/dest, preview the plan, run it (prompt 09).
 
 This view is pure wiring: it never runs core work on the UI thread and never touches a
 widget from a worker thread. The flow is:
 
 * **Preview** runs :meth:`Organizer.plan` on a :class:`Worker` and renders the resulting
-  :class:`~photorganizer.models.PlannedMove` rows into a table — no disk writes.
+  :class:`~photorganizer.models.PlannedMove` rows into a table — no disk writes. Rows whose
+  date came from filesystem time or ``now()`` (low confidence) are flagged, and a checkbox
+  filters the table down to just those for review. Companion-grouped rows (RAW+JPG,
+  Live Photo, sidecars — see ``core/organizer.py``) show a "+ N companions" count.
 * **Organize** runs :meth:`Organizer.execute` on a :class:`Worker` (honoring the Dry-run
   checkbox), driving the shell progress bar and status via the worker's
   :class:`QtProgressReporter` signals.
 * **Cancel** flips the worker's cooperative cancel token, which the organizer polls.
+
+The destination folder template and companion-pairing toggle are read from the persisted
+app settings (see the Settings view) so the CLI and GUI agree on the same layout.
 
 A summary area shows the :class:`~photorganizer.models.OperationResult` and lists failed
 files with a **Retry failed** button that re-executes a plan filtered to just those files.
@@ -26,7 +32,9 @@ from typing import TYPE_CHECKING
 import humanize
 from PySide6.QtCore import QObject, Signal
 
+from photorganizer.core import templates
 from photorganizer.core.organizer import Organizer
+from photorganizer.gui.views.settings import SettingsKey, SettingsStore
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import DuplicatePolicy, OperationResult, PlannedMove
 
@@ -45,7 +53,17 @@ class _ViewSignals(QObject):
     job_finished = Signal()
 
 
-_PREVIEW_COLUMNS = ("Source", "Destination (YEAR/MM)", "Action", "Taken", "Date source")
+#: ``DateSource`` values whose destination is a guess, not a read capture date.
+_LOW_CONFIDENCE_SOURCES = ("filesystem", "now")
+
+_PREVIEW_COLUMNS = (
+    "Source",
+    "Destination",
+    "Action",
+    "Taken",
+    "Date source",
+    "Companions",
+)
 
 _DUPLICATE_CHOICES: tuple[tuple[str, DuplicatePolicy], ...] = (
     ("Skip duplicates", DuplicatePolicy.SKIP),
@@ -57,7 +75,7 @@ _DUPLICATE_CHOICES: tuple[tuple[str, DuplicatePolicy], ...] = (
 class OrganizeView:
     """The Organize screen. Build it, then read :attr:`widget` to mount it in the shell."""
 
-    def __init__(self, shell: MainWindow) -> None:
+    def __init__(self, shell: MainWindow, store: SettingsStore) -> None:
         from PySide6.QtWidgets import (
             QAbstractItemView,
             QCheckBox,
@@ -74,24 +92,37 @@ class OrganizeView:
         )
 
         self._shell = shell
+        self._store = store
         self._worker: Worker | None = None
         self._total_files = 0
         self.signals = _ViewSignals()
 
+        from photorganizer.gui.widgets import make_header, mark_variant, polish_table
+
         self.widget = QWidget()
         root = QVBoxLayout(self.widget)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(10)
+
+        root.addWidget(
+            make_header(
+                "Organize",
+                "Sort photos into YEAR/MM folders by the date they were taken. "
+                "Preview first — nothing is written until you run Organize.",
+            )
+        )
 
         # --- Source / destination pickers ------------------------------------------------
         paths_box = QGroupBox("Folders")
         paths_layout = QVBoxLayout(paths_box)
 
-        self.source_edit = QLineEdit()
+        self.source_edit = QLineEdit(store.get_str(SettingsKey.LAST_ORGANIZE_SOURCE))
         self.source_edit.setPlaceholderText("Source folder containing photos")
         source_browse = QPushButton("Browse…")
         source_browse.clicked.connect(lambda: self._browse(self.source_edit))
         paths_layout.addLayout(self._labeled_row("Source:", self.source_edit, source_browse))
 
-        self.dest_edit = QLineEdit()
+        self.dest_edit = QLineEdit(store.get_str(SettingsKey.LAST_ORGANIZE_DEST))
         self.dest_edit.setPlaceholderText("Destination root for YEAR/MM folders")
         dest_browse = QPushButton("Browse…")
         dest_browse.clicked.connect(lambda: self._browse(self.dest_edit))
@@ -104,12 +135,15 @@ class OrganizeView:
         options_layout = QHBoxLayout(options_box)
 
         self.move_check = QCheckBox("Move files (instead of copy)")
+        self.move_check.setToolTip("Remove originals from the source after organizing")
         self.dry_run_check = QCheckBox("Dry run (no writes)")
+        self.dry_run_check.setToolTip("Simulate the run and report what would happen")
         self.dry_run_check.setChecked(True)
 
         self.duplicate_combo = QComboBox()
         for label, policy in _DUPLICATE_CHOICES:
             self.duplicate_combo.addItem(label, policy)
+        self._select_policy(store.get_str(SettingsKey.DUPLICATE_POLICY))
 
         options_layout.addWidget(self.move_check)
         options_layout.addWidget(QLabel("Duplicates:"))
@@ -121,8 +155,11 @@ class OrganizeView:
         # --- Action buttons --------------------------------------------------------------
         actions = QHBoxLayout()
         self.preview_btn = QPushButton("Preview")
+        self.preview_btn.setToolTip("Show the planned moves without touching any files")
         self.preview_btn.clicked.connect(self._on_preview)
         self.organize_btn = QPushButton("Organize")
+        mark_variant(self.organize_btn, "primary")
+        self.organize_btn.setToolTip("Run the plan (respects the Dry run checkbox)")
         self.organize_btn.clicked.connect(self._on_organize)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setEnabled(False)
@@ -134,12 +171,27 @@ class OrganizeView:
         root.addLayout(actions)
 
         # --- Preview table ---------------------------------------------------------------
+        self._last_plan: list[PlannedMove] = []
+        self._last_dest_dir: Path | None = None
+
+        filter_row = QHBoxLayout()
+        self.low_confidence_only_check = QCheckBox("Show low-confidence rows only")
+        self.low_confidence_only_check.setToolTip(
+            "Filter the table to files dated from filesystem time (or now()) — review these "
+            "before organizing."
+        )
+        self.low_confidence_only_check.toggled.connect(self._apply_row_filter)
+        filter_row.addWidget(self.low_confidence_only_check)
+        filter_row.addStretch(1)
+        root.addLayout(filter_row)
+
         self.table = QTableWidget(0, len(_PREVIEW_COLUMNS))
         self.table.setHorizontalHeaderLabels(list(_PREVIEW_COLUMNS))
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        polish_table(self.table)
         root.addWidget(self.table, 1)
 
         # --- Summary + retry -------------------------------------------------------------
@@ -153,6 +205,7 @@ class OrganizeView:
         self.failed_list.setHorizontalHeaderLabels(["Failed files"])
         self.failed_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.failed_list.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        polish_table(self.failed_list)
         self.failed_list.setVisible(False)
         summary_layout.addWidget(self.failed_list)
 
@@ -184,6 +237,14 @@ class OrganizeView:
         if chosen:
             edit.setText(chosen)
 
+    def _select_policy(self, value: str) -> None:
+        """Preselect the duplicate-policy combo entry whose enum value is ``value``."""
+        for i in range(self.duplicate_combo.count()):
+            data = self.duplicate_combo.itemData(i)
+            if isinstance(data, DuplicatePolicy) and data.value == value:
+                self.duplicate_combo.setCurrentIndex(i)
+                return
+
     def _build_organizer(self, *, dry_run: bool) -> Organizer | None:
         source = self.source_edit.text().strip()
         dest = self.dest_edit.text().strip()
@@ -196,13 +257,31 @@ class OrganizeView:
             return None
         policy = self.duplicate_combo.currentData()
         assert isinstance(policy, DuplicatePolicy)
-        return Organizer(
-            source_path,
-            Path(dest),
-            move_files=self.move_check.isChecked(),
-            dry_run=dry_run,
-            duplicate_policy=policy,
+        # Remember the chosen folders and policy for next launch.
+        self._store.update(
+            {
+                SettingsKey.LAST_ORGANIZE_SOURCE: source,
+                SettingsKey.LAST_ORGANIZE_DEST: dest,
+                SettingsKey.DUPLICATE_POLICY: policy.value,
+            }
         )
+        dest_path = Path(dest)
+        template = self._store.get_str(SettingsKey.ORGANIZE_TEMPLATE) or templates.DEFAULT_TEMPLATE
+        try:
+            organizer = Organizer(
+                source_path,
+                dest_path,
+                move_files=self.move_check.isChecked(),
+                dry_run=dry_run,
+                duplicate_policy=policy,
+                template=template,
+                pair_companions=self._store.get_bool(SettingsKey.PAIR_COMPANIONS),
+            )
+        except templates.TemplateError as exc:
+            logger.warning("Invalid organize folder template %r: %s", template, exc)
+            return None
+        self._last_dest_dir = dest_path
+        return organizer
 
     def _set_running(self, running: bool) -> None:
         self.preview_btn.setEnabled(not running)
@@ -236,29 +315,61 @@ class OrganizeView:
             return OperationResult(processed=len(captured))
 
         def on_done(_result: object) -> None:
+            self._last_plan = captured
             self._fill_table(captured)
-            logger.info("Preview complete: %d planned move(s).", len(captured))
+            low_confidence = sum(1 for m in captured if m.date_source in _LOW_CONFIDENCE_SOURCES)
+            logger.info(
+                "Preview complete: %d planned move(s)%s.",
+                len(captured),
+                f", {low_confidence} low-confidence" if low_confidence else "",
+            )
             self._shell.set_status(f"Preview: {len(captured)} planned move(s)")
             self._finish_worker()
 
         self._start_worker(job, on_done)
 
+    def _destination_text(self, move: PlannedMove) -> str:
+        """The destination shown in the table: relative to the chosen destination root."""
+        if self._last_dest_dir is not None:
+            try:
+                return move.dest.relative_to(self._last_dest_dir).as_posix()
+            except ValueError:
+                pass
+        return str(move.dest)
+
     def _fill_table(self, plan: list[PlannedMove]) -> None:
+        from PySide6.QtGui import QColor
         from PySide6.QtWidgets import QTableWidgetItem
 
+        low_confidence_bg = QColor("#fff3cd")
         self.table.setRowCount(len(plan))
         for row, move in enumerate(plan):
-            year_month = f"{move.taken.year}/{move.taken.month:02d}/{move.dest.name}"
             taken = move.taken.strftime("%Y-%m-%d %H:%M:%S")
+            low_confidence = move.date_source in _LOW_CONFIDENCE_SOURCES
+            date_source_text = (
+                f"{move.date_source} (low confidence)" if low_confidence else move.date_source
+            )
+            companions = f"+ {move.companion_count} companion(s)" if move.companion_count else ""
             cells = (
                 move.source.name,
-                year_month,
+                self._destination_text(move),
                 move.action,
                 taken,
-                move.date_source,
+                date_source_text,
+                companions,
             )
             for col, text in enumerate(cells):
-                self.table.setItem(row, col, QTableWidgetItem(text))
+                item = QTableWidgetItem(text)
+                if low_confidence:
+                    item.setBackground(low_confidence_bg)
+                self.table.setItem(row, col, item)
+        self._apply_row_filter()
+
+    def _apply_row_filter(self) -> None:
+        only_low_confidence = self.low_confidence_only_check.isChecked()
+        for row, move in enumerate(self._last_plan):
+            hide = only_low_confidence and move.date_source not in _LOW_CONFIDENCE_SOURCES
+            self.table.setRowHidden(row, hide)
 
     # --- Organize / retry -----------------------------------------------------------------
 
@@ -328,8 +439,8 @@ class OrganizeView:
         worker = Worker(job, reporter)
         self._worker = worker
 
-        reporter.finished.connect(on_done)
-        reporter.failed.connect(self._on_failed)
+        worker.finished.connect(on_done)
+        worker.failed.connect(self._on_failed)
         if drive_progress:
             reporter.started.connect(self._on_started)
             reporter.progress.connect(self._on_progress)

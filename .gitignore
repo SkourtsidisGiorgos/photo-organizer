@@ -12,4 +12,10 @@ dist/
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/
-*.spec
+.pytest_cache/
+
+# uv
+.python-version
+
+# PyInstaller build artifacts
+*.spec.bak

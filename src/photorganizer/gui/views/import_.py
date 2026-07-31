@@ -1,0 +1,430 @@
+"""Import view — pull new media from a phone/camera/SD card into the library (prompt 04).
+
+Mirrors the wiring pattern of the other views: :func:`~photorganizer.core.importer.plan_import`
+and :func:`~photorganizer.core.importer.execute_import` run on a :class:`Worker`, never on the
+UI thread. Scan hashes the source (the slow, honest phase — progress tracks bytes) and shows a
+preview table with one row per source file: filename, taken date (flagged when low-confidence),
+destination folder, and classification. Import only ever copies the ``new`` rows; the source is
+never written to, which the completion banner says explicitly so the owner knows it is safe to
+reformat the card.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import humanize
+from PySide6.QtCore import QObject, Signal
+
+from photorganizer.core.importer import (
+    ImportPlan,
+    ImportPlanItem,
+    ImportResult,
+    execute_import,
+    plan_import,
+)
+from photorganizer.gui.views.settings import SettingsKey, SettingsStore
+from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
+from photorganizer.models import DuplicatePolicy, OperationResult
+
+if TYPE_CHECKING:
+    from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QWidget
+
+    from photorganizer.gui.app import MainWindow
+
+logger = logging.getLogger(__name__)
+
+_PREVIEW_COLUMNS = ("Source", "Taken", "Destination (YEAR/MM)", "Status")
+
+_STATUS_LABELS: dict[str, str] = {
+    "new": "New",
+    "already_imported": "Already in library",
+    "duplicate_in_source": "Duplicate on source",
+}
+
+_DUPLICATE_CHOICES: tuple[tuple[str, DuplicatePolicy], ...] = (
+    ("Rename on conflict", DuplicatePolicy.RENAME),
+    ("Skip duplicates", DuplicatePolicy.SKIP),
+    ("Replace existing", DuplicatePolicy.REPLACE),
+)
+
+#: How many recent source paths to remember.
+_MAX_RECENT_SOURCES = 8
+
+
+class _ViewSignals(QObject):
+    """Internal signals for the Import view (also a clean hook for tests)."""
+
+    #: Emitted on the UI thread whenever a Scan/Import job has fully settled.
+    job_finished = Signal()
+
+
+class ImportView:
+    """The Import screen. Build it, then read :attr:`widget` to mount it in the shell."""
+
+    def __init__(self, shell: MainWindow, store: SettingsStore) -> None:
+        from PySide6.QtWidgets import (
+            QAbstractItemView,
+            QComboBox,
+            QGroupBox,
+            QHBoxLayout,
+            QHeaderView,
+            QLabel,
+            QLineEdit,
+            QPushButton,
+            QTableWidget,
+            QVBoxLayout,
+            QWidget,
+        )
+
+        self._shell = shell
+        self._store = store
+        self._worker: Worker | None = None
+        self._total_files = 0
+        self._plan: ImportPlan | None = None
+        self.signals = _ViewSignals()
+
+        from photorganizer.gui.widgets import make_header, mark_variant, polish_table
+
+        self.widget = QWidget()
+        root = QVBoxLayout(self.widget)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(10)
+
+        root.addWidget(
+            make_header(
+                "Import",
+                "Pull new photos and videos from a phone, camera, or SD card. Content "
+                "already in the library is detected by checksum and skipped, no matter "
+                "the filename — the source is only ever read, never modified.",
+            )
+        )
+
+        # --- Source / library pickers -----------------------------------------------------
+        paths_box = QGroupBox("Folders")
+        paths_layout = QVBoxLayout(paths_box)
+
+        last_source = store.get_str(SettingsKey.LAST_IMPORT_SOURCE)
+        self.source_edit = QLineEdit(last_source)
+        self.source_edit.setPlaceholderText("Source folder (phone transfer, SD card, downloads)")
+        source_browse = QPushButton("Browse…")
+        source_browse.clicked.connect(lambda: self._browse(self.source_edit))
+        paths_layout.addLayout(self._labeled_row("Source:", self.source_edit, source_browse))
+
+        self.recent_combo = QComboBox()
+        self.recent_combo.addItem("Recent sources…", "")
+        for path in store.get_list(SettingsKey.RECENT_IMPORT_SOURCES):
+            self.recent_combo.addItem(path, path)
+        self.recent_combo.currentIndexChanged.connect(self._on_recent_selected)
+        paths_layout.addWidget(self.recent_combo)
+
+        default_library = store.get_str(SettingsKey.LAST_IMPORT_LIBRARY) or store.get_str(
+            SettingsKey.LAST_ORGANIZE_DEST
+        )
+        self.library_edit = QLineEdit(default_library)
+        self.library_edit.setPlaceholderText("Library root (e.g. the Organize destination)")
+        library_browse = QPushButton("Browse…")
+        library_browse.clicked.connect(lambda: self._browse(self.library_edit))
+        paths_layout.addLayout(self._labeled_row("Library:", self.library_edit, library_browse))
+
+        root.addWidget(paths_box)
+
+        # --- Options -----------------------------------------------------------------------
+        options_box = QGroupBox("Options")
+        options_layout = QHBoxLayout(options_box)
+
+        self.duplicate_combo = QComboBox()
+        for label, policy in _DUPLICATE_CHOICES:
+            self.duplicate_combo.addItem(label, policy)
+        self._select_policy(store.get_str(SettingsKey.IMPORT_DUPLICATE_POLICY))
+
+        options_layout.addWidget(QLabel("Name conflicts:"))
+        options_layout.addWidget(self.duplicate_combo)
+        options_layout.addStretch(1)
+        root.addWidget(options_box)
+
+        # --- Action buttons ------------------------------------------------------------------
+        actions = QHBoxLayout()
+        self.scan_btn = QPushButton("Scan")
+        self.scan_btn.setToolTip("Hash the source and classify every file — never writes")
+        self.scan_btn.clicked.connect(self._on_scan)
+        self.import_btn = QPushButton("Import")
+        mark_variant(self.import_btn, "primary")
+        self.import_btn.setToolTip("Copy new files into the library")
+        self.import_btn.setEnabled(False)
+        self.import_btn.clicked.connect(self._on_import)
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self._on_cancel)
+        actions.addWidget(self.scan_btn)
+        actions.addWidget(self.import_btn)
+        actions.addWidget(self.cancel_btn)
+        actions.addStretch(1)
+        root.addLayout(actions)
+
+        # --- Preview table -------------------------------------------------------------------
+        self.table = QTableWidget(0, len(_PREVIEW_COLUMNS))
+        self.table.setHorizontalHeaderLabels(list(_PREVIEW_COLUMNS))
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        polish_table(self.table)
+        root.addWidget(self.table, 1)
+
+        # --- Summary + failures --------------------------------------------------------------
+        summary_box = QGroupBox("Result")
+        summary_layout = QVBoxLayout(summary_box)
+        self.summary_label = QLabel("No scan yet.")
+        self.summary_label.setWordWrap(True)
+        summary_layout.addWidget(self.summary_label)
+
+        self.failed_list = QTableWidget(0, 2)
+        self.failed_list.setHorizontalHeaderLabels(["Failed file", "Error"])
+        self.failed_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.failed_list.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        polish_table(self.failed_list)
+        self.failed_list.setVisible(False)
+        summary_layout.addWidget(self.failed_list)
+
+        root.addWidget(summary_box)
+
+    # --- UI helpers -----------------------------------------------------------------------
+
+    def _labeled_row(self, label: str, edit: QWidget, button: QWidget) -> QHBoxLayout:
+        from PySide6.QtWidgets import QHBoxLayout, QLabel
+
+        row = QHBoxLayout()
+        tag = QLabel(label)
+        tag.setMinimumWidth(70)
+        row.addWidget(tag)
+        row.addWidget(edit, 1)
+        row.addWidget(button)
+        return row
+
+    def _browse(self, edit: QLineEdit) -> None:
+        from PySide6.QtWidgets import QFileDialog
+
+        chosen = QFileDialog.getExistingDirectory(self.widget, "Select folder", edit.text())
+        if chosen:
+            edit.setText(chosen)
+
+    def _on_recent_selected(self) -> None:
+        path = self.recent_combo.currentData()
+        if path:
+            self.source_edit.setText(path)
+
+    def _select_policy(self, value: str) -> None:
+        for i in range(self.duplicate_combo.count()):
+            data = self.duplicate_combo.itemData(i)
+            if isinstance(data, DuplicatePolicy) and data.value == value:
+                self.duplicate_combo.setCurrentIndex(i)
+                return
+
+    def _remember_source(self, source: str) -> None:
+        recent = [p for p in self._store.get_list(SettingsKey.RECENT_IMPORT_SOURCES) if p != source]
+        recent.insert(0, source)
+        self._store.set(SettingsKey.RECENT_IMPORT_SOURCES, recent[:_MAX_RECENT_SOURCES])
+
+    def _set_running(self, running: bool) -> None:
+        self.scan_btn.setEnabled(not running)
+        self.import_btn.setEnabled(
+            not running and self._plan is not None and bool(self._plan.new_items)
+        )
+        self.cancel_btn.setEnabled(running)
+
+    # --- Scan -------------------------------------------------------------------------------
+
+    def _build_paths(self) -> tuple[Path, Path] | None:
+        source_text = self.source_edit.text().strip()
+        library_text = self.library_edit.text().strip()
+        if not source_text or not library_text:
+            logger.warning("Select both a source and a library folder first.")
+            return None
+        source = Path(source_text)
+        library = Path(library_text)
+        if not source.is_dir():
+            logger.warning("Source folder does not exist: %s", source_text)
+            return None
+        return source, library
+
+    def _on_scan(self) -> None:
+        paths = self._build_paths()
+        if paths is None:
+            return
+        source, library = paths
+        policy = self.duplicate_combo.currentData()
+        assert isinstance(policy, DuplicatePolicy)
+
+        self._store.update(
+            {
+                SettingsKey.LAST_IMPORT_SOURCE: str(source),
+                SettingsKey.LAST_IMPORT_LIBRARY: str(library),
+                SettingsKey.IMPORT_DUPLICATE_POLICY: policy.value,
+            }
+        )
+        self._remember_source(str(source))
+
+        logger.info("Scanning %s against library %s…", source, library)
+        self._shell.set_status("Scanning…")
+
+        captured: list[ImportPlan] = []
+
+        def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
+            imp_plan = plan_import(
+                source, library, duplicate_policy=policy, progress=rep, is_cancelled=cancel
+            )
+            captured.append(imp_plan)
+            return OperationResult(processed=len(imp_plan.items))
+
+        def on_done(_result: object) -> None:
+            self._set_plan(captured[0])
+            self._shell.set_status("Scan complete")
+            self._finish_worker()
+
+        self._start_worker(job, on_done, drive_progress=True)
+
+    def _set_plan(self, imp_plan: ImportPlan) -> None:
+        self._plan = imp_plan
+        self.failed_list.setVisible(False)
+        self.failed_list.setRowCount(0)
+
+        if not imp_plan.items:
+            self.table.setRowCount(0)
+            self.summary_label.setText("No supported photos or videos found in this source.")
+            return
+
+        self._fill_table(imp_plan.items)
+        self._update_summary(imp_plan)
+
+    def _fill_table(self, items: list[ImportPlanItem]) -> None:
+        from PySide6.QtWidgets import QTableWidgetItem
+
+        self.table.setRowCount(len(items))
+        for row, item in enumerate(items):
+            taken = item.taken.strftime("%Y-%m-%d %H:%M:%S")
+            if item.date_source in ("filesystem", "now"):
+                taken += " ⚠ low confidence"
+            dest_text = f"{item.taken.year}/{item.taken.month:02d}/{item.dest.name}"
+            cells = (
+                item.source.name,
+                taken,
+                dest_text,
+                _STATUS_LABELS[item.classification],
+            )
+            for col, text in enumerate(cells):
+                self.table.setItem(row, col, QTableWidgetItem(text))
+
+    def _update_summary(self, imp_plan: ImportPlan) -> None:
+        counts = imp_plan.counts
+        self.summary_label.setText(
+            f"{counts['new']} new ({humanize.naturalsize(imp_plan.new_bytes)}) · "
+            f"{counts['already_imported']} already in library · "
+            f"{counts['duplicate_in_source']} duplicate(s) on source"
+        )
+
+    # --- Import -----------------------------------------------------------------------------
+
+    def _on_import(self) -> None:
+        imp_plan = self._plan
+        if imp_plan is None or not imp_plan.new_items:
+            logger.warning("Scan first — nothing to import.")
+            return
+
+        logger.info("Importing %d new file(s)…", len(imp_plan.new_items))
+        self._shell.set_status("Importing…")
+
+        captured: list[ImportResult] = []
+
+        def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
+            result = execute_import(imp_plan, progress=rep, is_cancelled=cancel)
+            captured.append(result)
+            return OperationResult(
+                processed=result.imported,
+                skipped=result.skipped_already_present + result.skipped_source_duplicate,
+                failed=result.failed,
+                total_bytes=result.total_bytes,
+                duration_seconds=result.duration_seconds,
+                failed_files=[f.source for f in result.failed_files],
+            )
+
+        def on_done(_result: object) -> None:
+            self._show_import_summary(captured[0])
+            self._shell.set_status("Done")
+            self._finish_worker()
+
+        self._start_worker(job, on_done, drive_progress=True)
+
+    def _show_import_summary(self, result: ImportResult) -> None:
+        from PySide6.QtWidgets import QTableWidgetItem
+
+        speed = (
+            humanize.naturalsize(result.average_speed_bps) + "/s"
+            if result.duration_seconds > 0
+            else "—"
+        )
+        failure_note = (
+            f" ⚠ {result.failed} failed" if result.failed else ""
+        )
+        self.summary_label.setText(
+            f"Imported {result.imported}, {result.skipped_already_present} already present, "
+            f"{result.skipped_source_duplicate} source duplicate(s){failure_note} — "
+            f"{humanize.naturalsize(result.total_bytes)} in "
+            f"{humanize.naturaldelta(result.duration_seconds)} ({speed}). "
+            "Source not modified — safe to format after checking the result."
+        )
+
+        self.failed_list.setRowCount(len(result.failed_files))
+        for row, failure in enumerate(result.failed_files):
+            self.failed_list.setItem(row, 0, QTableWidgetItem(str(failure.source)))
+            self.failed_list.setItem(row, 1, QTableWidgetItem(failure.error))
+        self.failed_list.setVisible(bool(result.failed_files))
+
+    # --- Worker lifecycle -----------------------------------------------------------------
+
+    def _start_worker(
+        self,
+        job: Callable[[QtProgressReporter, CancelToken], OperationResult],
+        on_done: Callable[[object], None],
+        *,
+        drive_progress: bool = False,
+    ) -> None:
+        reporter = QtProgressReporter()
+        worker = Worker(job, reporter)
+        self._worker = worker
+
+        worker.finished.connect(on_done)
+        worker.failed.connect(self._on_failed)
+        if drive_progress:
+            reporter.started.connect(self._on_started)
+            reporter.progress.connect(self._on_progress)
+
+        self._set_running(True)
+        worker.start()
+
+    def _on_started(self, total_files: int, total_bytes: int) -> None:
+        self._total_files = total_files
+        self._shell.set_progress(0, max(total_files, 1))
+
+    def _on_progress(self, files_done: int, bytes_done: int) -> None:
+        self._shell.set_progress(files_done, max(self._total_files, 1))
+
+    def _on_failed(self, message: str) -> None:
+        logger.error("Import operation failed: %s", message)
+        self._shell.set_status("Failed")
+        self._finish_worker()
+
+    def _finish_worker(self) -> None:
+        if self._worker is not None:
+            self._worker.wait(2000)
+        self._worker = None
+        self._set_running(False)
+        self.signals.job_finished.emit()
+
+    def _on_cancel(self) -> None:
+        if self._worker is not None:
+            logger.info("Cancelling…")
+            self._shell.set_status("Cancelling…")
+            self._worker.cancel()

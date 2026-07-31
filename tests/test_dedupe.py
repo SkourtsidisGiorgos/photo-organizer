@@ -1,11 +1,20 @@
-"""Tests for the unified duplicate engine (prompt 04)."""
+"""Tests for the unified duplicate engine (prompt 04) and interactive review (prompt 06)."""
 
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from pathlib import Path
 
-from photorganizer.core.dedupe import Dedupe, _parse_base_and_sequence
+from photorganizer.core.dedupe import (
+    Dedupe,
+    GroupSelection,
+    MemberInfo,
+    ReviewGroup,
+    _parse_base_and_sequence,
+    apply_review,
+    choose_keeper,
+)
 
 
 def _write(path: Path, data: bytes, *, mtime: float | None = None) -> Path:
@@ -106,4 +115,159 @@ def test_min_size_floor_skips_tiny_files(tmp_path: Path) -> None:
 def test_parse_base_and_sequence() -> None:
     assert _parse_base_and_sequence("photo_2.jpg") == ("photo.jpg", 2)
     assert _parse_base_and_sequence("photo (3).jpg") == ("photo.jpg", 3)
+    assert _parse_base_and_sequence("plain.jpg") == ("plain.jpg", 0)
+
+
+# --- Interactive review (prompt 06) ---------------------------------------------------
+
+
+def test_enrich_attaches_metadata_without_touching_files(tmp_path: Path) -> None:
+    keep = _write(tmp_path / "a.jpg", _BLOB_A, mtime=1000)
+    dup = _write(tmp_path / "b.jpg", _BLOB_A, mtime=2000)
+
+    engine = Dedupe(tmp_path)
+    groups = engine.find()
+    review = engine.enrich(groups)
+
+    assert len(review) == 1
+    group = review[0]
+    assert [m.path for m in group.members] == [keep, dup]
+    assert group.suggested_keeper == 0
+    assert all(m.size == len(_BLOB_A) for m in group.members)
+    # Not real JPEGs, so dimensions can't be read — must degrade gracefully, not raise.
+    assert all(m.dimensions is None for m in group.members)
+    assert all(m.taken is not None and m.date_source for m in group.members)
+    # Enrichment is read-only.
+    assert keep.exists() and dup.exists()
+
+
+def _fake_review_group(sizes: list[int]) -> ReviewGroup:
+    """Build a `ReviewGroup` with synthetic members, without touching disk."""
+    members = [
+        MemberInfo(
+            path=Path(f"f{i}.jpg"),
+            size=size,
+            dimensions=None,
+            taken=datetime(2020, 1, 1 + i),
+            date_source="now",
+        )
+        for i, size in enumerate(sizes)
+    ]
+    return ReviewGroup(members=members, suggested_keeper=0, confidence=1.0)
+
+
+def test_group_selection_default_keeps_only_suggested() -> None:
+    group = _fake_review_group([10, 10, 10])
+
+    selection = GroupSelection.default_for(group)
+
+    assert selection.kept == {0}
+    assert [m.path.name for m in selection.to_delete(group)] == ["f1.jpg", "f2.jpg"]
+
+
+def test_group_selection_empty_means_keep_all() -> None:
+    group = _fake_review_group([10, 10, 10])
+    selection = GroupSelection(kept=set())
+    assert selection.to_delete(group) == []
+
+
+def test_choose_keeper_bulk_strategies() -> None:
+    group = ReviewGroup(
+        members=[
+            MemberInfo(
+                path=Path("small_old.jpg"),
+                size=10,
+                dimensions=None,
+                taken=datetime(2019, 1, 1),
+                date_source="exif",
+            ),
+            MemberInfo(
+                path=Path("large_new.jpg"),
+                size=1000,
+                dimensions=None,
+                taken=datetime(2023, 1, 1),
+                date_source="exif",
+            ),
+        ],
+        suggested_keeper=0,
+        confidence=1.0,
+    )
+    assert choose_keeper(group, "suggested") == 0
+    assert choose_keeper(group, "oldest") == 0
+    assert choose_keeper(group, "newest") == 1
+    assert choose_keeper(group, "largest") == 1
+
+
+def test_apply_review_deletes_exactly_the_non_kept_members(tmp_path: Path) -> None:
+    keep = _write(tmp_path / "a.jpg", _BLOB_A, mtime=1000)
+    dup1 = _write(tmp_path / "b.jpg", _BLOB_A, mtime=2000)
+    dup2 = _write(tmp_path / "c.jpg", _BLOB_A, mtime=3000)
+
+    engine = Dedupe(tmp_path)
+    review = engine.enrich(engine.find())
+    assert len(review) == 1
+
+    # Override the keeper: keep dup2 (index 2) instead of the auto-suggested keep (index 0).
+    selection = GroupSelection.keeping_only(2)
+    result = apply_review(tmp_path, review, [selection], delete=True)
+
+    assert not keep.exists()
+    assert not dup1.exists()
+    assert dup2.exists()
+    assert result.processed == 2
+    assert result.operation_id is not None
+
+
+def test_apply_review_dry_run_deletes_nothing(tmp_path: Path) -> None:
+    keep = _write(tmp_path / "a.jpg", _BLOB_A, mtime=1000)
+    dup = _write(tmp_path / "b.jpg", _BLOB_A, mtime=2000)
+
+    engine = Dedupe(tmp_path)
+    review = engine.enrich(engine.find())
+    selection = GroupSelection.default_for(review[0])
+
+    result = apply_review(tmp_path, review, [selection], delete=False)
+
+    assert keep.exists() and dup.exists()
+    assert result.processed == 1
+    assert result.operation_id is None
+
+
+def test_apply_review_keep_all_skips_group_entirely(tmp_path: Path) -> None:
+    keep = _write(tmp_path / "a.jpg", _BLOB_A, mtime=1000)
+    dup = _write(tmp_path / "b.jpg", _BLOB_A, mtime=2000)
+
+    engine = Dedupe(tmp_path)
+    review = engine.enrich(engine.find())
+    selection = GroupSelection(kept=set())  # user unchecked every member
+
+    result = apply_review(tmp_path, review, [selection], delete=True)
+
+    assert keep.exists() and dup.exists()
+    assert result.processed == 0
+    assert result.operation_id is None
+
+
+def test_apply_review_undo_restores_exactly_the_trashed_files(tmp_path: Path) -> None:
+    from photorganizer.core import trash
+
+    keep = _write(tmp_path / "a.jpg", _BLOB_A, mtime=1000)
+    dup1 = _write(tmp_path / "b.jpg", _BLOB_A, mtime=2000)
+    dup2 = _write(tmp_path / "c.jpg", _BLOB_A, mtime=3000)
+
+    engine = Dedupe(tmp_path)
+    review = engine.enrich(engine.find())
+    selection = GroupSelection.default_for(review[0])  # keeps "a.jpg", deletes b/c
+
+    result = apply_review(tmp_path, review, [selection], delete=True)
+    assert not dup1.exists() and not dup2.exists()
+    assert result.operation_id is not None
+
+    undo_report = trash.undo(tmp_path, result.operation_id)
+
+    assert keep.exists()
+    assert dup1.exists()
+    assert dup2.exists()
+    assert undo_report.restored == 2
+    assert undo_report.failed == 0
     assert _parse_base_and_sequence("plain.jpg") == ("plain.jpg", 0)

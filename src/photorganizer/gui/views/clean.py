@@ -23,8 +23,8 @@ from typing import TYPE_CHECKING, Generic, TypeVar
 import humanize
 from PySide6.QtCore import QObject, Signal, SignalInstance
 
-from photorganizer.core import clean
-from photorganizer.core.dedupe import Dedupe, DuplicateGroup
+from photorganizer.core import clean, trash
+from photorganizer.gui.views.duplicates import DuplicatesReviewSection
 from photorganizer.gui.views.settings import SettingsKey, SettingsStore
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import OperationResult
@@ -76,12 +76,18 @@ class _CleanSection(Generic[T]):
         self._worker: Worker | None = None
         self._total = 0
         self._candidates: list[T] = []
+        self._last_operation_id: str | None = None
+        self._last_directory: Path | None = None
         self.signals = _SectionSignals()
         #: Replaceable confirm hook: returns True to proceed with deletion.
         self.confirm_delete: Callable[[int], bool] = self._confirm_delete_dialog
 
+        from photorganizer.gui.widgets import mark_variant, polish_table
+
         self.widget = QWidget()
         root = QVBoxLayout(self.widget)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
 
         paths_box = QGroupBox("Folder")
         paths_layout = QVBoxLayout(paths_box)
@@ -98,8 +104,12 @@ class _CleanSection(Generic[T]):
 
         actions = QHBoxLayout()
         self.scan_btn = QPushButton("Scan")
+        mark_variant(self.scan_btn, "primary")
+        self.scan_btn.setToolTip("Preview candidates — nothing is deleted")
         self.scan_btn.clicked.connect(self._on_scan)
         self.delete_btn = QPushButton("Delete")
+        mark_variant(self.delete_btn, "danger")
+        self.delete_btn.setToolTip("Permanently delete the files found by the last scan")
         self.delete_btn.setEnabled(False)
         self.delete_btn.clicked.connect(self._on_delete)
         self.cancel_btn = QPushButton("Cancel")
@@ -117,6 +127,7 @@ class _CleanSection(Generic[T]):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        polish_table(self.table)
         root.addWidget(self.table, 1)
 
         from PySide6.QtWidgets import QLabel
@@ -124,6 +135,16 @@ class _CleanSection(Generic[T]):
         self.summary_label = QLabel("No scan yet.")
         self.summary_label.setWordWrap(True)
         root.addWidget(self.summary_label)
+
+        undo_row = QHBoxLayout()
+        self.undo_btn = QPushButton("Undo")
+        mark_variant(self.undo_btn, "primary")
+        self.undo_btn.setToolTip("Restore the files just moved to trash to their original paths")
+        self.undo_btn.setVisible(False)
+        self.undo_btn.clicked.connect(self._on_undo)
+        undo_row.addWidget(self.undo_btn)
+        undo_row.addStretch(1)
+        root.addLayout(undo_row)
 
     # --- Subclass hooks -------------------------------------------------------------------
 
@@ -258,14 +279,57 @@ class _CleanSection(Generic[T]):
             assert isinstance(result, OperationResult)
             self._candidates = []
             self.table.setRowCount(0)
-            self.summary_label.setText(
-                f"Deleted {result.processed}, failed {result.failed} — "
-                f"freed {humanize.naturalsize(result.total_bytes)}."
-            )
+            if result.operation_id:
+                self.summary_label.setText(
+                    f"Moved {result.processed} file(s) to trash, {result.failed} failed — "
+                    f"freed {humanize.naturalsize(result.total_bytes)}."
+                )
+                self._last_operation_id = result.operation_id
+                self._last_directory = directory
+                self.undo_btn.setText(f"Undo (restore {result.processed} file(s))")
+                self.undo_btn.setVisible(True)
+            else:
+                self.summary_label.setText(
+                    f"Deleted {result.processed}, failed {result.failed} — "
+                    f"freed {humanize.naturalsize(result.total_bytes)}."
+                )
+                self.undo_btn.setVisible(False)
             self._shell.set_status("Done")
             self._finish_worker(self.signals.delete_finished)
 
         self._start_worker(job, on_done, drive_progress=True)
+
+    def _on_undo(self) -> None:
+        if self._last_operation_id is None or self._last_directory is None:
+            return
+        op_id = self._last_operation_id
+        directory = self._last_directory
+        logger.info("Undoing trash operation %s…", op_id)
+        self._shell.set_status("Undoing…")
+
+        def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
+            undo_report = trash.undo(directory, op_id, reporter=rep)
+            return OperationResult(
+                processed=undo_report.restored,
+                failed=undo_report.failed,
+                skipped=undo_report.already_restored,
+            )
+
+        def on_done(result: object) -> None:
+            assert isinstance(result, OperationResult)
+            self.summary_label.setText(
+                f"Restored {result.processed} file(s), {result.failed} failed."
+            )
+            logger.info(
+                "Undo complete: %d restored, %d failed.", result.processed, result.failed
+            )
+            self.undo_btn.setVisible(False)
+            self._last_operation_id = None
+            self._last_directory = None
+            self._shell.set_status("Done")
+            self._finish_worker(self.signals.delete_finished)
+
+        self._start_worker(job, on_done, drive_progress=False)
 
     # --- Worker lifecycle -----------------------------------------------------------------
 
@@ -280,8 +344,8 @@ class _CleanSection(Generic[T]):
         worker = Worker(job, reporter)
         self._worker = worker
 
-        reporter.finished.connect(on_done)
-        reporter.failed.connect(self._on_failed)
+        worker.finished.connect(on_done)
+        worker.failed.connect(self._on_failed)
         if drive_progress:
             reporter.started.connect(self._on_started)
             reporter.progress.connect(self._on_progress)
@@ -316,68 +380,10 @@ class _CleanSection(Generic[T]):
 
 
 # --- Concrete sections ----------------------------------------------------------------
-
-
-class _DuplicatesSection(_CleanSection[DuplicateGroup]):
-    """Duplicate groups: each kept file plus its removable copies."""
-
-    noun = "duplicate file(s)"
-
-    def build_options(self) -> QWidget | None:
-        from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QSpinBox
-
-        box = QGroupBox("Options")
-        layout = QHBoxLayout(box)
-
-        self.min_size_spin = QSpinBox()
-        self.min_size_spin.setRange(0, 1_000_000_000)
-        self.min_size_spin.setValue(1024)
-        layout.addWidget(QLabel("Min size (bytes):"))
-        layout.addWidget(self.min_size_spin)
-
-        self.workers_spin = QSpinBox()
-        self.workers_spin.setRange(0, 256)
-        self.workers_spin.setValue(0)
-        self.workers_spin.setToolTip("0 = auto")
-        layout.addWidget(QLabel("Workers:"))
-        layout.addWidget(self.workers_spin)
-
-        self.max_verify_spin = QSpinBox()
-        self.max_verify_spin.setRange(1, 1_000_000)
-        self.max_verify_spin.setValue(1000)
-        layout.addWidget(QLabel("Max verify:"))
-        layout.addWidget(self.max_verify_spin)
-        layout.addStretch(1)
-        return box
-
-    def _build_dedupe(self, directory: Path) -> Dedupe:
-        workers = self.workers_spin.value() or None
-        return Dedupe(
-            directory,
-            min_size=self.min_size_spin.value(),
-            max_verify=self.max_verify_spin.value(),
-            workers=workers,
-        )
-
-    def columns(self) -> Sequence[str]:
-        return ("Keep", "Delete (redundant copy)", "Confidence", "Reclaimable")
-
-    def scan(self, directory: Path) -> list[DuplicateGroup]:
-        return self._build_dedupe(directory).find()
-
-    def row_for(self, candidate: DuplicateGroup) -> Sequence[str]:
-        delete_names = ", ".join(d.path.name for d in candidate.duplicates)
-        return (
-            candidate.keep.path.name,
-            delete_names,
-            f"{candidate.confidence * 100:.0f}%",
-            humanize.naturalsize(candidate.reclaimable_bytes),
-        )
-
-    def delete(
-        self, directory: Path, candidates: list[DuplicateGroup], reporter: QtProgressReporter
-    ) -> OperationResult:
-        return self._build_dedupe(directory).apply(candidates, delete=True, reporter=reporter)
+#
+# Duplicates (prompt 06) has its own, much richer sub-section — see
+# ``gui/views/duplicates.py``'s ``DuplicatesReviewSection`` — since a duplicate group needs
+# thumbnails and a per-member keeper decision rather than a single preview-table row.
 
 
 class _BlurrySection(_CleanSection[clean.BlurCandidate]):
@@ -471,16 +477,27 @@ class CleanView:
     def __init__(self, shell: MainWindow, store: SettingsStore) -> None:
         from PySide6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
 
+        from photorganizer.gui.widgets import make_header
+
         self._shell = shell
         self._store = store
 
-        self.duplicates = _DuplicatesSection(shell, store)
+        self.duplicates = DuplicatesReviewSection(shell, store)
         self.blurry = _BlurrySection(shell, store)
         self.small = _SmallSection(shell, store)
         self.pairs = _PairsSection(shell, store)
 
         self.widget = QWidget()
         layout = QVBoxLayout(self.widget)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(10)
+        layout.addWidget(
+            make_header(
+                "Clean",
+                "Find and remove clutter: duplicates, blurry shots, tiny images, and "
+                "JPGs that shadow a RAW file. Scan is always a safe preview.",
+            )
+        )
         self.tabs = QTabWidget()
         self.tabs.addTab(self.duplicates.widget, "Duplicates")
         self.tabs.addTab(self.blurry.widget, "Blurry")

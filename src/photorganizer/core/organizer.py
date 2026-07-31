@@ -1,17 +1,25 @@
-"""Organize media into ``<dest>/YEAR/MM/`` folders by capture date.
+"""Organize media into destination folders by capture date, per a configurable template.
 
 This is the behavior the rewrite most needs to preserve, ported from the legacy
 ``PhotoOrganizer`` as a **plan-then-execute** engine:
 
 - :meth:`Organizer.plan` is pure — it scans the source, resolves each file's capture date,
   and returns a list of :class:`~photorganizer.models.PlannedMove` describing the intended
-  ``YEAR/MM`` destinations and actions. It touches no destination files, so it doubles as
-  the dry-run preview.
+  destinations and actions. It touches no destination files, so it doubles as the dry-run
+  preview.
 - :meth:`Organizer.execute` performs a plan: making directories, copying/moving with
   integrity verification and retries, honoring dry-run, and reporting progress.
 
-Folder layout (preserved exactly): ``year = str(date.year)``,
-``month = str(date.month).zfill(2)`` -> ``<dest>/YEAR/MM/<filename>``.
+Folder layout is driven by :mod:`photorganizer.core.templates` (prompt 09); the default
+template, ``"{year}/{month}"``, renders exactly the historical hardcoded
+``<dest>/YEAR/MM/<filename>`` layout.
+
+Companion grouping (prompt 09, on by default): RAW+JPG, HEIC/JPG+Live-Photo-``.mov``, and
+``.xmp``/``.aae`` sidecars sharing an exact basename in the same source folder are kept
+together — the group's primary (RAW beats JPG, image beats its Live-Photo video) resolves the
+date and every member files into the same destination folder under it, renaming together as a
+unit on collision. Sidecars are the only non-:data:`~photorganizer.models.SUPPORTED` files this
+module ever touches, and only as companions.
 """
 
 from __future__ import annotations
@@ -25,12 +33,15 @@ from pathlib import Path
 import humanize
 import psutil
 
+from photorganizer.core import templates
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.scan import scan_to_list
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
 from photorganizer.models import (
     DuplicatePolicy,
     FileAction,
+    MediaFile,
+    MediaKind,
     OperationResult,
     PlannedMove,
 )
@@ -43,6 +54,16 @@ _DISK_SAFETY_MARGIN = 100 * 1024 * 1024
 _QUICK_COMPARE_BYTES = 512
 # Same-size files whose mtimes differ by <= this many seconds are treated as duplicates.
 _MTIME_DUPLICATE_WINDOW = 2.0
+# Sidecar suffixes companion-grouped along with their owning media file — the only
+# non-SUPPORTED files this module ever plans/moves, and only riding along with a companion.
+_SIDECAR_SUFFIXES: frozenset[str] = frozenset({".xmp", ".aae"})
+# Lower sorts first: which kind wins as a companion group's primary (RAW beats JPG/image,
+# image beats its Live-Photo video).
+_PRIMARY_PRIORITY: dict[MediaKind, int] = {
+    MediaKind.RAW: 0,
+    MediaKind.IMAGE: 1,
+    MediaKind.VIDEO: 2,
+}
 
 
 class DiskSpaceError(RuntimeError):
@@ -61,13 +82,19 @@ class Organizer:
         dry_run: bool = False,
         duplicate_policy: DuplicatePolicy = DuplicatePolicy.SKIP,
         retry_count: int = 3,
+        template: str = templates.DEFAULT_TEMPLATE,
+        pair_companions: bool = True,
     ) -> None:
+        # Validated eagerly (before any scanning/planning) so a typo surfaces immediately.
+        templates.validate_template(template)
         self.source_dir = source_dir
         self.dest_dir = dest_dir
         self.move_files = move_files
         self.dry_run = dry_run
         self.duplicate_policy = duplicate_policy
         self.retry_count = retry_count
+        self.template = template
+        self.pair_companions = pair_companions
 
     # --- Planning (pure, no filesystem writes) ---------------------------------------
 
@@ -77,65 +104,87 @@ class Organizer:
         Safe to call for a dry-run preview. Within a single planning pass we track names
         already claimed in each target folder so that two source files mapping to the same
         destination name are disambiguated consistently (the second is renamed/skipped just
-        as it would be against an on-disk file).
+        as it would be against an on-disk file). When ``pair_companions`` is enabled (the
+        default), same-basename RAW+JPG/Live-Photo/sidecar groups are detected and planned as
+        a unit; disabled, every file plans independently exactly as it always has.
         """
         moves: list[PlannedMove] = []
         # Names reserved per target dir during this plan, so intra-batch collisions resolve.
         reserved: dict[Path, set[str]] = {}
 
-        for media in scan_to_list(self.source_dir):
-            date_result = resolve_taken_date(media.path)
+        media = scan_to_list(self.source_dir)
+        groups: list[tuple[MediaFile, list[Path]]] = (
+            _group_media_by_companions(media) if self.pair_companions else [(m, []) for m in media]
+        )
+
+        for primary, companions in groups:
+            date_result = resolve_taken_date(primary.path)
             taken = date_result.taken
-            target_dir = self.dest_dir / str(taken.year) / f"{taken.month:02d}"
+            rendered = templates.render_template(self.template, taken, primary.kind)
+            target_dir = self.dest_dir / rendered
             claimed = reserved.setdefault(target_dir, set())
 
-            dest, action = self._resolve_destination(media.path, target_dir, claimed)
+            if not companions:
+                dest, action = self._resolve_destination(primary.path, target_dir, claimed)
+                if action != "skip":
+                    claimed.add(dest.name)
+                moves.append(
+                    PlannedMove(
+                        source=primary.path,
+                        dest=dest,
+                        taken=taken,
+                        date_source=date_result.source,
+                        action=action,
+                    )
+                )
+                continue
+
+            dests, action = resolve_destination_group(
+                primary.path,
+                companions,
+                target_dir,
+                claimed,
+                self.duplicate_policy,
+                "move" if self.move_files else "copy",
+            )
             if action != "skip":
-                claimed.add(dest.name)
+                claimed.update(p.name for p in dests.values())
 
             moves.append(
                 PlannedMove(
-                    source=media.path,
-                    dest=dest,
+                    source=primary.path,
+                    dest=dests[primary.path],
                     taken=taken,
                     date_source=date_result.source,
                     action=action,
+                    group_primary=primary.path,
+                    companion_count=len(companions),
                 )
             )
+            for companion in companions:
+                moves.append(
+                    PlannedMove(
+                        source=companion,
+                        dest=dests[companion],
+                        taken=taken,
+                        date_source=date_result.source,
+                        action=action,
+                        group_primary=primary.path,
+                    )
+                )
         return moves
 
     def _resolve_destination(
         self, source: Path, target_dir: Path, claimed: set[str]
     ) -> tuple[Path, FileAction]:
         """Decide the destination path + action for one file given the duplicate policy."""
-        base_dest = target_dir / source.name
-        conflict = base_dest.name in claimed or base_dest.exists()
-
-        if not conflict:
-            return base_dest, ("move" if self.move_files else "copy")
-
-        if self.duplicate_policy is DuplicatePolicy.REPLACE:
-            return base_dest, ("move" if self.move_files else "copy")
-
-        if self.duplicate_policy is DuplicatePolicy.SKIP:
-            # Only an on-disk file with the same name can be a true duplicate to skip.
-            if base_dest.exists() and _is_duplicate_file(source, base_dest):
-                return base_dest, "skip"
-            return self._unique_name(base_dest, claimed), ("move" if self.move_files else "copy")
-
-        # RENAME: always disambiguate.
-        return self._unique_name(base_dest, claimed), ("move" if self.move_files else "copy")
-
-    @staticmethod
-    def _unique_name(dest: Path, claimed: set[str]) -> Path:
-        """Append ``_1``, ``_2``, ... until the name is free on disk and within this plan."""
-        base, suffix = dest.stem, dest.suffix
-        counter = 1
-        candidate = dest
-        while candidate.name in claimed or candidate.exists():
-            candidate = dest.parent / f"{base}_{counter}{suffix}"
-            counter += 1
-        return candidate
+        return resolve_destination(
+            source,
+            target_dir,
+            claimed,
+            self.duplicate_policy,
+            "move" if self.move_files else "copy",
+        )
 
     # --- Execution -------------------------------------------------------------------
 
@@ -289,6 +338,155 @@ class Organizer:
             return path.stat().st_size
         except OSError:
             return 0
+
+
+# --- Companion grouping (prompt 09) ---------------------------------------------------
+
+
+def _group_media_by_companions(media: list[MediaFile]) -> list[tuple[MediaFile, list[Path]]]:
+    """Group scanned media into ``(primary, companions)`` pairs by exact same-folder basename.
+
+    Only an *exact* ``(parent, stem)`` match pairs — ``IMG_001.jpg`` and ``IMG_001 (1).jpg``
+    have different stems and never group. ``companions`` holds companion *paths* only (other
+    SUPPORTED siblings sharing the primary's directory+stem, plus any ``.xmp``/``.aae``
+    sidecar of that basename); a companion's own date is never resolved; it inherits the
+    primary's. Files with no companions come back with an empty list — a "singleton" group
+    that :meth:`Organizer.plan` treats identically to a file scanned with pairing disabled.
+    """
+    by_key: dict[tuple[Path, str], list[MediaFile]] = {}
+    order: list[tuple[Path, str]] = []
+    for m in media:
+        key = (m.path.parent, m.path.stem)
+        if key not in by_key:
+            order.append(key)
+        by_key.setdefault(key, []).append(m)
+
+    groups: list[tuple[MediaFile, list[Path]]] = []
+    for key in order:
+        members = by_key[key]
+        primary = min(
+            members, key=lambda m: (_PRIMARY_PRIORITY[m.kind], m.path.suffix.lower())
+        )
+        companions = [m.path for m in members if m.path != primary.path]
+        companions.extend(_find_sidecars(primary.path))
+        groups.append((primary, companions))
+    return groups
+
+
+def _find_sidecars(primary_path: Path) -> list[Path]:
+    """Same-basename ``.xmp``/``.aae`` sidecars of ``primary_path``.
+
+    These are the only non-:data:`~photorganizer.models.SUPPORTED` files organize ever plans or
+    moves, and only as companions of a media file — never independently.
+    """
+    found: list[Path] = []
+    for suffix in sorted(_SIDECAR_SUFFIXES):
+        for candidate_suffix in (suffix, suffix.upper()):
+            candidate = primary_path.with_suffix(candidate_suffix)
+            if candidate.is_file():
+                found.append(candidate)
+                break
+    return found
+
+
+def resolve_destination_group(
+    primary: Path,
+    companions: list[Path],
+    target_dir: Path,
+    claimed: set[str],
+    duplicate_policy: DuplicatePolicy,
+    action: FileAction,
+) -> tuple[dict[Path, Path], FileAction]:
+    """Decide destinations for an entire companion group as one unit.
+
+    Every member (the primary and its companions) keeps the *same* stem — a collision bumps
+    the whole group's stem together (``IMG_001_1.dng`` + ``IMG_001_1.jpg``), never splitting
+    it. The ``SKIP``-as-true-duplicate check only ever looks at the primary, mirroring
+    :func:`resolve_destination`'s single-file semantics.
+    """
+    members = [primary, *companions]
+    suffixes = [m.suffix for m in members]
+
+    def names_for(stem: str) -> list[str]:
+        return [f"{stem}{suffix}" for suffix in suffixes]
+
+    def dests_for(stem: str) -> dict[Path, Path]:
+        return {m: target_dir / f"{stem}{m.suffix}" for m in members}
+
+    base_stem = primary.stem
+    conflict = any(
+        name in claimed or (target_dir / name).exists() for name in names_for(base_stem)
+    )
+    if not conflict or duplicate_policy is DuplicatePolicy.REPLACE:
+        return dests_for(base_stem), action
+
+    if duplicate_policy is DuplicatePolicy.SKIP:
+        primary_base_dest = target_dir / f"{base_stem}{primary.suffix}"
+        if primary_base_dest.exists() and _is_duplicate_file(primary, primary_base_dest):
+            return dests_for(base_stem), "skip"
+
+    stem = _group_unique_stem(base_stem, suffixes, target_dir, claimed)
+    return dests_for(stem), action
+
+
+def _group_unique_stem(
+    base_stem: str, suffixes: list[str], target_dir: Path, claimed: set[str]
+) -> str:
+    """Append ``_1``, ``_2``, ... until every member's name is free on disk and within this plan."""
+    counter = 1
+    while True:
+        candidate_stem = f"{base_stem}_{counter}"
+        names = [f"{candidate_stem}{suffix}" for suffix in suffixes]
+        if all(name not in claimed and not (target_dir / name).exists() for name in names):
+            return candidate_stem
+        counter += 1
+
+
+# --- Destination resolution (shared with core/importer.py) ---------------------------
+
+
+def resolve_destination(
+    source: Path,
+    target_dir: Path,
+    claimed: set[str],
+    duplicate_policy: DuplicatePolicy,
+    action: FileAction,
+) -> tuple[Path, FileAction]:
+    """Decide the destination path + action for one file given a duplicate policy.
+
+    Standalone so both :class:`Organizer` and ``core/importer.py`` share one
+    collision-resolution implementation instead of duplicating the ``YEAR/MM`` +
+    ``DuplicatePolicy`` logic. ``action`` is the action to return for a clean placement
+    (``"copy"`` or ``"move"``); a policy-driven skip always overrides it.
+    """
+    base_dest = target_dir / source.name
+    conflict = base_dest.name in claimed or base_dest.exists()
+
+    if not conflict:
+        return base_dest, action
+
+    if duplicate_policy is DuplicatePolicy.REPLACE:
+        return base_dest, action
+
+    if duplicate_policy is DuplicatePolicy.SKIP:
+        # Only an on-disk file with the same name can be a true duplicate to skip.
+        if base_dest.exists() and _is_duplicate_file(source, base_dest):
+            return base_dest, "skip"
+        return _unique_name(base_dest, claimed), action
+
+    # RENAME: always disambiguate.
+    return _unique_name(base_dest, claimed), action
+
+
+def _unique_name(dest: Path, claimed: set[str]) -> Path:
+    """Append ``_1``, ``_2``, ... until the name is free on disk and within this plan."""
+    base, suffix = dest.stem, dest.suffix
+    counter = 1
+    candidate = dest
+    while candidate.name in claimed or candidate.exists():
+        candidate = dest.parent / f"{base}_{counter}{suffix}"
+        counter += 1
+    return candidate
 
 
 # --- Duplicate / integrity helpers (ported from legacy, made standalone) -------------

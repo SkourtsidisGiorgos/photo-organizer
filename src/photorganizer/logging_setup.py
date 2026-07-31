@@ -168,10 +168,20 @@ def configure_logging(
     # --- Display handlers. ------------------------------------------------------------
     display_handlers: list[logging.Handler] = []
     if rich:
+        from rich.console import Console
         from rich.logging import RichHandler
 
+        # Logs go to stderr, never stdout: commands like `stats --json`/`sync verify` write
+        # machine-readable data to stdout, and a log line interleaved there would corrupt it
+        # for any pipe/redirect. This is the standard CLI convention (data on stdout,
+        # diagnostics on stderr) and applies to every rich-logged command, not just one.
         display_handlers.append(
-            RichHandler(rich_tracebacks=True, show_path=False, omit_repeated_times=False)
+            RichHandler(
+                console=Console(stderr=True),
+                rich_tracebacks=True,
+                show_path=False,
+                omit_repeated_times=False,
+            )
         )
 
     curated_handlers: list[logging.Handler] = list(extra_handlers or [])

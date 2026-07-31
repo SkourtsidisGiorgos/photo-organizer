@@ -55,7 +55,9 @@ class DuplicatePolicy(Enum):
 
 
 #: Where a resolved capture date came from — useful for flagging low-confidence dates.
-DateSource = Literal["exif", "exiftool", "filesystem", "now"]
+#: ``"xmp"`` (prompt 09) is a same-basename ``.xmp`` sidecar, read between exiftool and
+#: filesystem in the fallback chain; low confidence remains exactly ``{"filesystem", "now"}``.
+DateSource = Literal["exif", "exiftool", "xmp", "filesystem", "now"]
 
 #: The concrete action planned/performed for a single file.
 FileAction = Literal["copy", "move", "skip"]
@@ -84,6 +86,15 @@ class PlannedMove:
 
     ``plan`` is pure: building a list of these touches no destination files, which makes
     dry-run previews and tests trivial.
+
+    ``group_primary``/``companion_count`` (prompt 09) record companion-group membership when
+    RAW+JPG/Live-Photo/sidecar pairing is enabled: every member of a group (the primary and its
+    companions) shares ``group_primary`` (the primary's own ``source``) and the primary's
+    resolved ``taken``/``date_source``; only the primary's row carries a nonzero
+    ``companion_count`` (how many *other* members ride along with it), which previews use to
+    render grouped rows ("+ 2 companions"). Both default to values that make an ungrouped move
+    (pairing disabled, or a file with no companions) indistinguishable from before this field
+    existed.
     """
 
     source: Path
@@ -91,6 +102,8 @@ class PlannedMove:
     taken: datetime
     date_source: DateSource
     action: FileAction
+    group_primary: Path | None = None
+    companion_count: int = 0
 
 
 @dataclass(slots=True)
@@ -103,6 +116,9 @@ class OperationResult:
     total_bytes: int = 0
     duration_seconds: float = 0.0
     failed_files: list[Path] = field(default_factory=list)
+    #: Trash operation id, set when this result's deletions were routed through the trash
+    #: (see ``core/trash.py``) — lets a frontend print/wire the exact undo command.
+    operation_id: str | None = None
 
     @property
     def average_speed_bps(self) -> float:

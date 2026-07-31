@@ -59,10 +59,6 @@ class QtProgressReporter(QObject):
     started = Signal(int, int)
     #: Emitted after each file with cumulative ``(files_done, bytes_done)``.
     progress = Signal(int, int)
-    #: Emitted once on success with the operation's :class:`OperationResult`.
-    finished = Signal(object)
-    #: Emitted once if the operation raises, carrying the error message.
-    failed = Signal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -85,7 +81,11 @@ class QtProgressReporter(QObject):
         return None
 
     def on_done(self, result: OperationResult) -> None:
-        self.finished.emit(result)
+        # Terminal completion lives on Worker (finished/failed), not here: core operations
+        # already call on_done themselves as part of the shared events contract, and preview/
+        # scan jobs don't. Emitting a signal here would fire it twice for execute/convert/
+        # delete jobs. This is a deliberate no-op; see Worker.run.
+        return None
 
 
 class Worker(QThread):
@@ -98,9 +98,18 @@ class Worker(QThread):
 
     ``fn`` is invoked with the supplied reporter and a :class:`CancelToken` so it can report
     progress and observe cancellation. Its return value (an :class:`OperationResult`) is
-    delivered via ``QtProgressReporter.finished``; an exception via ``QtProgressReporter``'s
-    ``failed`` signal.
+    delivered via :attr:`finished`; an exception via :attr:`failed`. These terminal signals
+    live on ``Worker`` itself (not the reporter) so completion fires exactly once per job:
+    core operations already call ``reporter.on_done(result)`` themselves on success, and
+    preview/scan jobs don't, so a reporter-hosted ``finished`` signal would either double-fire
+    or never fire depending on the job. ``Worker.run`` is the single place that observes the
+    outcome of ``fn`` and reports it, once, regardless of what the callable did internally.
     """
+
+    #: Emitted once on success with the operation's :class:`OperationResult`.
+    finished = Signal(object)
+    #: Emitted once if the operation raises, carrying the error message.
+    failed = Signal(str)
 
     def __init__(
         self,
@@ -129,6 +138,6 @@ class Worker(QThread):
             result = self._fn(self._reporter, self._cancel)
         except Exception as exc:
             logger.exception("Worker operation failed")
-            self._reporter.failed.emit(str(exc))
+            self.failed.emit(str(exc))
         else:
-            self._reporter.on_done(result)
+            self.finished.emit(result)

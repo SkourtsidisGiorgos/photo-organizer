@@ -113,6 +113,17 @@ def test_extra_handlers_are_curated(tmp_path: Path) -> None:
     assert "a warning" in seen
 
 
+def test_rich_handler_writes_to_stderr_not_stdout() -> None:
+    """Commands like `stats --json` write data to stdout; a log line landing there too
+    would corrupt it for any pipe/redirect. The CLI's RichHandler must target stderr."""
+    configure_logging(rich=True)
+
+    handler = next(
+        h for h in logging.getLogger("photorganizer").handlers if type(h).__name__ == "RichHandler"
+    )
+    assert handler.console.stderr is True
+
+
 def test_rich_handler_not_curated_only_extra(tmp_path: Path) -> None:
     # The CLI's own handler stream should not get the curation filter; only extra_handlers do.
     seen: list[str] = []
@@ -126,3 +137,38 @@ def test_rich_handler_not_curated_only_extra(tmp_path: Path) -> None:
 
     logging.getLogger("photorganizer.test").info("routine diagnostic")
     assert "routine diagnostic" in seen  # not curated when disabled
+
+
+# --- Core logging contract -----------------------------------------------------
+
+
+def test_no_print_in_core_modules(tmp_path: Path) -> None:
+    """Guard test: core modules must emit through logging, never print().
+
+    This protects the original regression where logs didn't appear in the UI because
+    code used print() instead of logging. The check is simple: grep for "print(" in
+    the core source files.
+    """
+    from pathlib import Path
+
+    core_dir = Path(__file__).parent.parent / "src" / "photorganizer" / "core"
+    if not core_dir.exists():
+        pytest.skip("core dir not found")
+
+    violations = []
+    for py_file in core_dir.rglob("*.py"):
+        text = py_file.read_text()
+        # Ignore lines that are comments or strings (heuristic: # " or ')
+        for i, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if "print(" in stripped and not stripped.startswith("#"):
+                # Could be inside a string literal; allow it if the line contains both "
+                # quotes around the print (likely a docstring or example)
+                if '"' in stripped or "'" in stripped:
+                    # Check if print( is actually part of the code or just a string
+                    if "print(" in stripped.split('"')[0] and "print(" in stripped.split("'")[0]:
+                        violations.append(f"{py_file.relative_to(core_dir)}:{i}: {line.strip()}")
+                else:
+                    violations.append(f"{py_file.relative_to(core_dir)}:{i}: {line.strip()}")
+
+    assert not violations, "Found print() calls in core modules:\n" + "\n".join(violations)

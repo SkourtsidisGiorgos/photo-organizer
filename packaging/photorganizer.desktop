@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Photo Organizer
+Comment=Organize, clean, and convert your photo collection
+Exec=@EXEC@
+Icon=@ICON@
+Terminal=false
+Categories=Graphics;Photography;
+StartupWMClass=Photo Organizer

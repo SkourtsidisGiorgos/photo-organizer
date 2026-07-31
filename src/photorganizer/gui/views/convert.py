@@ -64,8 +64,20 @@ class ConvertView:
         self._total_files = 0
         self.signals = _ViewSignals()
 
+        from photorganizer.gui.widgets import make_header, mark_variant
+
         self.widget = QWidget()
         root = QVBoxLayout(self.widget)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(10)
+
+        root.addWidget(
+            make_header(
+                "Convert",
+                "Batch-convert RAW files to JPG. Higher quality means larger files; "
+                "95 is a good default.",
+            )
+        )
 
         # --- Source / destination pickers ------------------------------------------------
         paths_box = QGroupBox("Folders")
@@ -108,6 +120,7 @@ class ConvertView:
         # --- Action buttons --------------------------------------------------------------
         actions = QHBoxLayout()
         self.convert_btn = QPushButton("Convert")
+        mark_variant(self.convert_btn, "primary")
         self.convert_btn.clicked.connect(self._on_convert)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setEnabled(False)
@@ -215,8 +228,8 @@ class ConvertView:
         worker = Worker(job, reporter)
         self._worker = worker
 
-        reporter.finished.connect(on_done)
-        reporter.failed.connect(self._on_failed)
+        worker.finished.connect(on_done)
+        worker.failed.connect(self._on_failed)
         reporter.started.connect(self._on_started)
         reporter.progress.connect(self._on_progress)
 
