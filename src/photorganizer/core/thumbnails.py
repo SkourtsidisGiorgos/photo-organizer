@@ -179,16 +179,16 @@ def _raw_embedded_preview(source: Path) -> Image.Image:
         try:
             rotation = _RAW_ROTATIONS.get(raw.sizes.flip, 0)
             thumb = raw.extract_thumb()
-        except rawpy.LibRawNoThumbnailError:  # type: ignore[attr-defined]
+        except rawpy.LibRawNoThumbnailError:
             rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
             return Image.fromarray(rgb)
 
-    if thumb.format == rawpy.ThumbFormat.JPEG:  # type: ignore[attr-defined]
+    if thumb.format == rawpy.ThumbFormat.JPEG:
         image: Image.Image = Image.open(io.BytesIO(thumb.data))
         if _ORIENTATION_TAG in image.getexif():
             return image
         return image.rotate(rotation, expand=True)
-    if thumb.format == rawpy.ThumbFormat.BITMAP:  # type: ignore[attr-defined]
+    if thumb.format == rawpy.ThumbFormat.BITMAP:
         return Image.fromarray(thumb.data).rotate(  # type: ignore[arg-type]
             rotation, expand=True
         )

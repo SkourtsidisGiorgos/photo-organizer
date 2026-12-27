@@ -53,10 +53,10 @@ def _postprocess(raw: Any) -> Any:
     """Demosaic a RAW with the legacy high-quality settings, rotated upright."""
     return raw.postprocess(
         use_camera_wb=True,
-        demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,  # type: ignore[attr-defined]
+        demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
         output_bps=16,
         no_auto_bright=True,
-        output_color=rawpy.ColorSpace.sRGB,  # type: ignore[attr-defined]
+        output_color=rawpy.ColorSpace.sRGB,
         bright=1.0,
     )
 
