@@ -77,7 +77,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 from photorganizer.models import RAW_FORMATS, VIDEO_FORMATS
 
@@ -88,6 +88,9 @@ THUMB_SIZE: tuple[int, int] = (256, 256)
 
 #: Bytes sampled from the start of the file for the cache-key fingerprint.
 _SAMPLE_BYTES = 4096
+#: Part of the cache key. Raise it when thumbnails come out differently, so old ones are redone.
+_RENDER_VERSION = 2
+_ORIENTATION_TAG = 274
 
 _THUMBS_SUBDIR = "thumbs"
 _PHOTORGANIZER_DIR = ".photorganizer"
@@ -130,7 +133,7 @@ def content_key(path: Path) -> str:
     hasher = hashlib.blake2b(digest_size=16)
     try:
         stat = path.stat()
-        hasher.update(f"{stat.st_size}:{stat.st_mtime_ns}".encode())
+        hasher.update(f"v{_RENDER_VERSION}:{stat.st_size}:{stat.st_mtime_ns}".encode())
         with path.open("rb") as fh:
             hasher.update(fh.read(_SAMPLE_BYTES))
     except OSError as exc:
@@ -160,21 +163,34 @@ def _ensure_placeholder(thumbs_dir: Path, name: str, size: tuple[int, int], glyp
     return path
 
 
+#: LibRaw's ``flip`` codes for a rotated camera, as counter-clockwise degrees.
+_RAW_ROTATIONS = {3: 180, 5: 90, 6: 270}
+
+
 def _raw_embedded_preview(source: Path) -> Image.Image:
-    """The embedded JPEG/bitmap preview of a RAW file, or a fast half-size demosaic."""
+    """The embedded JPEG/bitmap preview of a RAW file, or a fast half-size demosaic.
+
+    Upright, unless it is a JPEG that carries its own orientation tag for the caller to apply.
+    """
     import rawpy
 
     with rawpy.imread(str(source)) as raw:
         try:
+            rotation = _RAW_ROTATIONS.get(raw.sizes.flip, 0)
             thumb = raw.extract_thumb()
         except rawpy.LibRawNoThumbnailError:  # type: ignore[attr-defined]
             rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8)
             return Image.fromarray(rgb)
 
     if thumb.format == rawpy.ThumbFormat.JPEG:  # type: ignore[attr-defined]
-        return Image.open(io.BytesIO(thumb.data))
+        image: Image.Image = Image.open(io.BytesIO(thumb.data))
+        if _ORIENTATION_TAG in image.getexif():
+            return image
+        return image.rotate(rotation, expand=True)
     if thumb.format == rawpy.ThumbFormat.BITMAP:  # type: ignore[attr-defined]
-        return Image.fromarray(thumb.data)  # type: ignore[arg-type]
+        return Image.fromarray(thumb.data).rotate(  # type: ignore[arg-type]
+            rotation, expand=True
+        )
     raise ValueError(f"Unsupported embedded thumbnail format: {thumb.format!r}")
 
 
@@ -184,7 +200,7 @@ def _decode(source: Path, size: tuple[int, int]) -> Image.Image:
     else:
         image = Image.open(source)
         image.load()
-    image = image.convert("RGB")
+    image = ImageOps.exif_transpose(image).convert("RGB")
     image.thumbnail(size)
     return image
 

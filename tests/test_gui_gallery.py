@@ -109,9 +109,7 @@ def test_tree_counts_match_seeded_library(qtbot, tmp_path: Path) -> None:
     assert months_2023 == {1: 2, 7: 1}
 
 
-def test_tree_widget_has_all_photos_years_and_unorganized_items(
-    qtbot, tmp_path: Path
-) -> None:
+def test_tree_widget_has_all_photos_years_and_unorganized_items(qtbot, tmp_path: Path) -> None:
     root = tmp_path / "library"
     _seed_library(root)
     view = _make_view(qtbot, tmp_path)

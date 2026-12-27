@@ -78,9 +78,7 @@ def test_already_imported_detected_under_different_filename(
     tmp_path: Path, seeded_library: Path
 ) -> None:
     """The killer feature: same bytes, different name -> already_imported, not new."""
-    source = make_tree(
-        tmp_path / "card", {"whatsapp_export_12345.jpg": b"already-here-bytes"}
-    )
+    source = make_tree(tmp_path / "card", {"whatsapp_export_12345.jpg": b"already-here-bytes"})
     plan = plan_import(source, seeded_library)
 
     assert plan.counts["already_imported"] == 1

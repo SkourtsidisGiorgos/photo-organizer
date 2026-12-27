@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from os import cpu_count
 from pathlib import Path
 from typing import Literal, Protocol
@@ -31,6 +32,8 @@ from PIL import Image
 
 from photorganizer.core import trash
 from photorganizer.core.dates import resolve_taken_date
+from photorganizer.core.index import CancellableToken, _null_token, digest_lookup
+from photorganizer.core.scan import scan
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
 from photorganizer.models import IMAGE_FORMATS, RAW_FORMATS, DateSource, OperationResult
 
@@ -58,7 +61,6 @@ except ImportError:  # pragma: no cover - depends on environment
 
 _DEFAULT_MIN_SIZE = 1024
 _DEFAULT_CONFIDENCE = 0.95
-_DEFAULT_MAX_VERIFY = 1000
 # Files whose ctimes are within this many seconds count as "similar" for confidence.
 _TIMESTAMP_TOLERANCE = 300.0
 # Bytes sampled from the middle of a file for the fast pre-filter hash.
@@ -233,7 +235,7 @@ class Dedupe:
         *,
         min_size: int = _DEFAULT_MIN_SIZE,
         confidence_threshold: float = _DEFAULT_CONFIDENCE,
-        max_verify: int = _DEFAULT_MAX_VERIFY,
+        max_verify: int | None = None,
         workers: int | None = None,
     ) -> None:
         self.directory = directory
@@ -241,16 +243,18 @@ class Dedupe:
         self.confidence_threshold = confidence_threshold
         self.max_verify = max_verify
         self.workers = workers or min(32, (cpu_count() or 1) * 4)
+        #: Candidates skipped by the last :meth:`find` because of ``max_verify``.
+        self.unchecked = 0
 
     # --- Discovery -------------------------------------------------------------------
 
     def _scan(self) -> list[FileInfo]:
+        """Stat every photo and video. Other files are none of a photo cleaner's business."""
         files: list[FileInfo] = []
-        for path in self.directory.rglob("*"):
-            if path.is_relative_to(self.directory / ".photorganizer"):
-                continue
+        for media in scan(self.directory):
+            path = media.path
             try:
-                if not path.is_file() or path.is_symlink():
+                if path.is_symlink():
                     continue
                 stat = path.stat()
             except OSError as exc:
@@ -330,12 +334,14 @@ class Dedupe:
         return hasher.hexdigest()
 
     @staticmethod
-    def _full_hash(path: Path) -> str:
+    def _full_hash(path: Path, token: CancellableToken = _null_token) -> str:
         """Authoritative whole-content hash used to confirm a deletion is safe."""
         hasher = _new_hasher()
         try:
             with path.open("rb") as fh:
                 while chunk := fh.read(_HASH_CHUNK):
+                    if token.is_cancelled():
+                        return f"cancelled:{path}"
                     hasher.update(chunk)
         except OSError:
             return f"error:{path}"
@@ -347,13 +353,23 @@ class Dedupe:
 
     # --- Public API ------------------------------------------------------------------
 
-    def find(self) -> list[DuplicateGroup]:
+    def find(
+        self,
+        *,
+        reporter: ProgressReporter = NULL_REPORTER,
+        is_cancelled: CancellableToken | None = None,
+    ) -> list[DuplicateGroup]:
         """Find byte-identical duplicate groups without deleting anything.
 
         Pipeline: scan -> drop hard links -> group by size -> fast sample-hash pre-filter
         -> authoritative full-hash confirmation. Only files with identical full content are
         ever placed in the same group, so bursts with differing content are never grouped.
+
+        If ``max_verify`` is set and reached, :attr:`unchecked` says how many candidate files
+        were not looked at. A cancelled search returns the groups confirmed so far.
         """
+        token = is_cancelled if is_cancelled is not None else _null_token
+        self.unchecked = 0
         files = self._drop_hard_links(self._scan())
         if not files:
             return []
@@ -365,20 +381,26 @@ class Dedupe:
         candidates = [grp for grp in size_groups.values() if len(grp) > 1]
         groups: list[DuplicateGroup] = []
         verified = 0
+        reporter.on_start(total_files=sum(len(g) for g in candidates), total_bytes=0)
 
         for group in candidates:
-            if verified >= self.max_verify:
-                logger.info(
-                    "Max-verify limit (%d) reached; skipping %d further candidate files",
-                    self.max_verify,
-                    len(group),
+            if token.is_cancelled():
+                break
+            if self.max_verify is not None and verified >= self.max_verify:
+                self.unchecked = sum(len(g) for g in candidates) - verified
+                logger.warning(
+                    "Stopped after checking %d files (max-verify); %d possible duplicates were "
+                    "not checked.",
+                    verified,
+                    self.unchecked,
                 )
                 break
             verified += len(group)
 
             # 1) Cheap sample-hash pre-filter to avoid full-reading obvious non-matches.
+            group_size = group[0].size
             sampled = self._hash_many(
-                [f.path for f in group], lambda p: self._sample_hash(p, p.stat().st_size)
+                [f.path for f in group], partial(self._sample_hash, size=group_size)
             )
             by_sample: dict[str, list[FileInfo]] = defaultdict(list)
             for f in group:
@@ -388,7 +410,9 @@ class Dedupe:
             for bucket in by_sample.values():
                 if len(bucket) < 2:
                     continue
-                full = self._hash_many([f.path for f in bucket], self._full_hash)
+                full = self._hash_many(
+                    [f.path for f in bucket], partial(self._full_hash, token=token)
+                )
                 by_content: dict[str, list[FileInfo]] = defaultdict(list)
                 for f in bucket:
                     by_content[full[f.path]].append(f)
@@ -403,9 +427,13 @@ class Dedupe:
                             confidence=self._confidence(identical),
                         )
                     )
+            for f in group:
+                reporter.on_file(f.path, 0)
         return groups
 
-    def enrich(self, groups: list[DuplicateGroup]) -> list[ReviewGroup]:
+    def enrich(
+        self, groups: list[DuplicateGroup], *, is_cancelled: CancellableToken | None = None
+    ) -> list[ReviewGroup]:
         """Attach per-member display metadata to already-found groups. Touches no files.
 
         This is the second half of the "plan" side of interactive review (:meth:`find` is
@@ -414,8 +442,11 @@ class Dedupe:
         without executing anything. Reads (stat, EXIF, header-only RAW sizing) only; no file
         is moved, renamed, or deleted.
         """
+        token = is_cancelled if is_cancelled is not None else _null_token
         review: list[ReviewGroup] = []
         for group in groups:
+            if token.is_cancelled():
+                break
             members = [self._member_info(f) for f in (group.keep, *group.duplicates)]
             review.append(
                 ReviewGroup(members=members, suggested_keeper=0, confidence=group.confidence)
@@ -482,19 +513,16 @@ class Dedupe:
                 self.directory,
                 "dedupe",
                 [dup.path for dup in all_dupes],
+                index_lookup=digest_lookup(self.directory),
                 reporter=reporter,
             )
             trashed = {tf.original_path for tf in manifest.files if tf.status == "trashed"}
             for dup in all_dupes:
                 if dup.path in trashed:
-                    log_and_report(
-                        logger, reporter, logging.INFO, f"Moved to trash: {dup.path}"
-                    )
+                    log_and_report(logger, reporter, logging.INFO, f"Moved to trash: {dup.path}")
                     result.processed += 1
                 else:
-                    log_and_report(
-                        logger, reporter, logging.ERROR, f"Failed to trash {dup.path}"
-                    )
+                    log_and_report(logger, reporter, logging.ERROR, f"Failed to trash {dup.path}")
                     result.failed += 1
                     result.failed_files.append(dup.path)
             result.operation_id = manifest.operation_id
@@ -513,6 +541,14 @@ class Dedupe:
 # --- Interactive review execution ---------------------------------------------------
 
 
+def _is_still_there(member: MemberInfo) -> bool:
+    """Whether a reviewed file is still on disk with the size it had during the review."""
+    try:
+        return member.path.stat().st_size == member.size
+    except OSError:
+        return False
+
+
 def apply_review(
     root: Path,
     groups: Sequence[ReviewGroup],
@@ -529,13 +565,27 @@ def apply_review(
     every member" edge case, where an empty ``kept`` means "keep all") contributes nothing.
     Like :meth:`Dedupe.apply`, deletion always goes through :mod:`photorganizer.core.trash`
     as a single operation, so the whole batch is undoable with one call.
+
+    Time passes between the scan and the click: a group none of whose kept files is still there
+    is left alone, because its "duplicates" are the only copies left.
     """
     if len(groups) != len(selections):
         raise ValueError("groups and selections must be the same length")
 
     to_delete: list[MemberInfo] = []
     for group, selection in zip(groups, selections, strict=True):
-        to_delete.extend(selection.to_delete(group))
+        doomed = selection.to_delete(group)
+        kept = [m for i, m in enumerate(group.members) if i in selection.kept]
+        if doomed and not any(_is_still_there(m) for m in kept):
+            log_and_report(
+                logger,
+                reporter,
+                logging.WARNING,
+                f"Keeping every copy of {kept[0].path.name}: the one you chose to keep has "
+                f"changed or is gone. Scan again.",
+            )
+            continue
+        to_delete.extend(doomed)
 
     result = OperationResult()
     total_bytes = sum(m.size for m in to_delete)
@@ -561,7 +611,11 @@ def apply_review(
 
     if to_delete:
         manifest = trash.trash(
-            root, "dedupe-review", [m.path for m in to_delete], reporter=reporter
+            root,
+            "dedupe-review",
+            [m.path for m in to_delete],
+            index_lookup=digest_lookup(root),
+            reporter=reporter,
         )
         trashed = {tf.original_path for tf in manifest.files if tf.status == "trashed"}
         for member in to_delete:

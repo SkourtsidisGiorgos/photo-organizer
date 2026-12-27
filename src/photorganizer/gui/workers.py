@@ -23,10 +23,15 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal
+from shiboken6 import isValid
 
 from photorganizer.models import OperationResult
 
 logger = logging.getLogger(__name__)
+
+#: Every started worker whose result has not been delivered yet. Holding them here keeps a
+#: ``QThread`` from being destroyed while its thread still runs, which aborts the process.
+_live_workers: set[Worker] = set()
 
 
 class CancelToken:
@@ -116,8 +121,12 @@ class Worker(QThread):
         fn: Callable[[QtProgressReporter, CancelToken], OperationResult],
         reporter: QtProgressReporter,
         parent: QObject | None = None,
+        *,
+        background: bool = False,
     ) -> None:
         super().__init__(parent)
+        #: Work nobody would miss (thumbnails), so closing the window doesn't ask about it.
+        self.background = background
         self._fn = fn
         self._reporter = reporter
         self._cancel = CancelToken()
@@ -125,6 +134,53 @@ class Worker(QThread):
     @property
     def reporter(self) -> QtProgressReporter:
         return self._reporter
+
+    def deliver_to(
+        self,
+        owner: QObject,
+        on_done: Callable[[object], None],
+        on_failed: Callable[[str], None],
+        *,
+        on_started: Callable[[int, int], None] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> None:
+        """Connect the job's signals to slots that use ``owner`` (a view's widget).
+
+        A job can outlive the widget that started it. Its result is dropped then, instead of
+        being written into a widget that no longer exists.
+        """
+
+        def deliver_done(result: object) -> None:
+            self._settle()
+            if isValid(owner):
+                on_done(result)
+
+        def deliver_failed(message: str) -> None:
+            self._settle()
+            if isValid(owner):
+                on_failed(message)
+
+        self.finished.connect(deliver_done)
+        self.failed.connect(deliver_failed)
+        if on_started is not None:
+            started_slot = on_started
+            self._reporter.started.connect(
+                lambda files, size: started_slot(files, size) if isValid(owner) else None
+            )
+        if on_progress is not None:
+            progress_slot = on_progress
+            self._reporter.progress.connect(
+                lambda files, size: progress_slot(files, size) if isValid(owner) else None
+            )
+
+    def _settle(self) -> None:
+        """Wait for the thread to end. It has already emitted its result, so this is instant."""
+        self.wait()
+        _live_workers.discard(self)
+
+    def start(self, priority: QThread.Priority = QThread.Priority.InheritPriority) -> None:
+        _live_workers.add(self)
+        super().start(priority)
 
     def cancel(self) -> None:
         """Request cooperative cancellation; the callable must poll the token."""
@@ -137,7 +193,22 @@ class Worker(QThread):
         try:
             result = self._fn(self._reporter, self._cancel)
         except Exception as exc:
-            logger.exception("Worker operation failed")
+            # The view shows the message; the traceback is for the log file only.
+            logger.info("Worker operation failed", exc_info=True)
             self.failed.emit(str(exc))
         else:
             self.finished.emit(result)
+
+
+def running_workers() -> list[Worker]:
+    """Workers whose thread is still running."""
+    return [w for w in _live_workers if w.isRunning()]
+
+
+def stop_all_workers() -> None:
+    """Cancel every worker and block until their threads have ended."""
+    for worker in list(_live_workers):
+        worker.cancel()
+    for worker in list(_live_workers):
+        worker.wait()
+    _live_workers.clear()

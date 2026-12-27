@@ -11,6 +11,7 @@ to widgets without running core on the UI thread and without triggering real del
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -189,7 +190,7 @@ def test_convert_view_runs(qtbot, _store: SettingsStore, tmp_path: Path, monkeyp
     monkeypatch.setattr(
         convert,
         "resolve_taken_date",
-        lambda _p: SimpleNamespace(taken=__import__("datetime").datetime(2022, 5, 1)),
+        lambda _p: SimpleNamespace(taken=datetime(2022, 5, 1), source="exif"),
     )
 
     src, dst = tmp_path / "raw", tmp_path / "jpg"

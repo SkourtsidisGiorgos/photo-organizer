@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 from photorganizer.core import index, sync
+from photorganizer.core.fileops import InsufficientSpaceError
 from photorganizer.core.sync import (
-    InsufficientSpaceError,
     LibraryDiff,
     Resolution,
     compare,
@@ -388,7 +388,7 @@ def test_insufficient_space_fails_before_writing(
         used = 99
         free = 1
 
-    monkeypatch.setattr(sync.shutil, "disk_usage", lambda _root: FakeUsage())
+    monkeypatch.setattr("shutil.disk_usage", lambda _root: FakeUsage())
 
     with pytest.raises(InsufficientSpaceError, match="Not enough free space"):
         execute(p)

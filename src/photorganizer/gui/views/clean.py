@@ -76,6 +76,8 @@ class _CleanSection(Generic[T]):
         self._worker: Worker | None = None
         self._total = 0
         self._candidates: list[T] = []
+        #: The folder the current candidates were found in, whatever the path field says now.
+        self._scanned_directory: Path | None = None
         self._last_operation_id: str | None = None
         self._last_directory: Path | None = None
         self.signals = _SectionSignals()
@@ -109,7 +111,7 @@ class _CleanSection(Generic[T]):
         self.scan_btn.clicked.connect(self._on_scan)
         self.delete_btn = QPushButton("Delete")
         mark_variant(self.delete_btn, "danger")
-        self.delete_btn.setToolTip("Permanently delete the files found by the last scan")
+        self.delete_btn.setToolTip("Move the files listed below to the trash")
         self.delete_btn.setEnabled(False)
         self.delete_btn.clicked.connect(self._on_delete)
         self.cancel_btn = QPushButton("Cancel")
@@ -152,12 +154,15 @@ class _CleanSection(Generic[T]):
         """Return an options widget for this section, or ``None`` if it has no options."""
         return None
 
+    def read_options(self) -> None:
+        """Copy option widgets into plain attributes; :meth:`scan` runs off the UI thread."""
+
     @abstractmethod
     def columns(self) -> Sequence[str]:
         """Return the table column headers."""
 
     @abstractmethod
-    def scan(self, directory: Path) -> list[T]:
+    def scan(self, directory: Path, reporter: QtProgressReporter, cancel: CancelToken) -> list[T]:
         """Return the candidate rows for ``directory`` (pure: no deletion)."""
 
     @abstractmethod
@@ -168,7 +173,7 @@ class _CleanSection(Generic[T]):
     def delete(
         self, directory: Path, candidates: list[T], reporter: QtProgressReporter
     ) -> OperationResult:
-        """Perform the irreversible deletion of ``candidates`` and return the result."""
+        """Move exactly ``candidates`` to the trash and return the result."""
 
     # --- UI helpers -----------------------------------------------------------------------
 
@@ -215,7 +220,8 @@ class _CleanSection(Generic[T]):
         reply = QMessageBox.question(
             self.widget,
             "Confirm deletion",
-            f"Permanently delete {count} {self.noun}? This cannot be undone.",
+            f"Move {count} {self.noun} from {self._scanned_directory} to the trash? "
+            "You can undo this.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -229,22 +235,28 @@ class _CleanSection(Generic[T]):
             return
         logger.info("Scanning %s…", directory)
         self._shell.set_status("Scanning…")
+        self.read_options()
 
         captured: list[T] = []
 
         def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
-            captured.extend(self.scan(directory))
+            captured.extend(self.scan(directory, rep, cancel))
             return OperationResult(processed=len(captured))
 
         def on_done(_result: object) -> None:
             self._candidates = captured
+            self._scanned_directory = directory
             self._fill_table(captured)
-            self.summary_label.setText(f"Found {len(captured)} {self.noun}.")
+            stopped = self._worker is not None and self._worker.is_cancelled()
+            self.summary_label.setText(
+                f"Found {len(captured)} {self.noun}"
+                + (" before the scan was stopped." if stopped else ".")
+            )
             logger.info("Scan complete: %d %s.", len(captured), self.noun)
             self._shell.set_status(f"Scan: {len(captured)} {self.noun}")
             self._finish_worker(self.signals.scan_finished)
 
-        self._start_worker(job, on_done, drive_progress=False)
+        self._start_worker(job, on_done, drive_progress=True)
 
     def _fill_table(self, candidates: list[T]) -> None:
         from PySide6.QtWidgets import QTableWidgetItem
@@ -257,10 +269,8 @@ class _CleanSection(Generic[T]):
     # --- Delete ---------------------------------------------------------------------------
 
     def _on_delete(self) -> None:
-        directory = self._directory()
-        if directory is None:
-            return
-        if not self._candidates:
+        directory = self._scanned_directory
+        if directory is None or not self._candidates:
             logger.warning("Scan first; nothing to delete.")
             return
         count = len(self._candidates)
@@ -320,9 +330,7 @@ class _CleanSection(Generic[T]):
             self.summary_label.setText(
                 f"Restored {result.processed} file(s), {result.failed} failed."
             )
-            logger.info(
-                "Undo complete: %d restored, %d failed.", result.processed, result.failed
-            )
+            logger.info("Undo complete: %d restored, %d failed.", result.processed, result.failed)
             self.undo_btn.setVisible(False)
             self._last_operation_id = None
             self._last_directory = None
@@ -344,11 +352,13 @@ class _CleanSection(Generic[T]):
         worker = Worker(job, reporter)
         self._worker = worker
 
-        worker.finished.connect(on_done)
-        worker.failed.connect(self._on_failed)
-        if drive_progress:
-            reporter.started.connect(self._on_started)
-            reporter.progress.connect(self._on_progress)
+        worker.deliver_to(
+            self.widget,
+            on_done,
+            self._on_failed,
+            on_started=self._on_started if drive_progress else None,
+            on_progress=self._on_progress if drive_progress else None,
+        )
 
         self._set_running(True)
         worker.start()
@@ -366,9 +376,10 @@ class _CleanSection(Generic[T]):
         self._finish_worker(self.signals.scan_finished)
 
     def _finish_worker(self, done_signal: SignalInstance) -> None:
-        if self._worker is not None:
-            self._worker.wait(2000)
+        if self._worker is not None and self._worker.is_cancelled():
+            self._shell.set_status("Cancelled")
         self._worker = None
+        self._shell.clear_progress()
         self._set_running(False)
         done_signal.emit()
 
@@ -402,11 +413,18 @@ class _BlurrySection(_CleanSection[clean.BlurCandidate]):
         layout.addStretch(1)
         return box
 
+    def read_options(self) -> None:
+        self._threshold = self.threshold_spin.value()
+
     def columns(self) -> Sequence[str]:
         return ("Path", "Score", "Size")
 
-    def scan(self, directory: Path) -> list[clean.BlurCandidate]:
-        return clean.find_blurry_images(directory, threshold=self.threshold_spin.value())
+    def scan(
+        self, directory: Path, reporter: QtProgressReporter, cancel: CancelToken
+    ) -> list[clean.BlurCandidate]:
+        return clean.find_blurry_images(
+            directory, threshold=self._threshold, reporter=reporter, is_cancelled=cancel
+        )
 
     def row_for(self, candidate: clean.BlurCandidate) -> Sequence[str]:
         return (str(candidate.path), f"{candidate.score:.1f}", humanize.naturalsize(candidate.size))
@@ -415,7 +433,7 @@ class _BlurrySection(_CleanSection[clean.BlurCandidate]):
         self, directory: Path, candidates: list[clean.BlurCandidate], reporter: QtProgressReporter
     ) -> OperationResult:
         return clean.clean_blurry_images(
-            directory, threshold=self.threshold_spin.value(), delete=True, reporter=reporter
+            directory, candidates=candidates, delete=True, reporter=reporter
         )
 
 
@@ -435,11 +453,18 @@ class _SmallSection(_CleanSection[clean.SmallCandidate]):
         layout.addStretch(1)
         return box
 
+    def read_options(self) -> None:
+        self._max_dimension = self.dimension_spin.value()
+
     def columns(self) -> Sequence[str]:
         return ("Path", "Dimensions", "Size")
 
-    def scan(self, directory: Path) -> list[clean.SmallCandidate]:
-        return clean.find_small_images(directory, max_dimension=self.dimension_spin.value())
+    def scan(
+        self, directory: Path, reporter: QtProgressReporter, cancel: CancelToken
+    ) -> list[clean.SmallCandidate]:
+        return clean.find_small_images(
+            directory, max_dimension=self._max_dimension, reporter=reporter, is_cancelled=cancel
+        )
 
     def row_for(self, candidate: clean.SmallCandidate) -> Sequence[str]:
         w, h = candidate.dimensions
@@ -449,7 +474,7 @@ class _SmallSection(_CleanSection[clean.SmallCandidate]):
         self, directory: Path, candidates: list[clean.SmallCandidate], reporter: QtProgressReporter
     ) -> OperationResult:
         return clean.clean_small_images(
-            directory, max_dimension=self.dimension_spin.value(), delete=True, reporter=reporter
+            directory, candidates=candidates, delete=True, reporter=reporter
         )
 
 
@@ -459,8 +484,10 @@ class _PairsSection(_CleanSection[clean.PairCandidate]):
     def columns(self) -> Sequence[str]:
         return ("JPG (delete)", "RAW (keep)", "Size")
 
-    def scan(self, directory: Path) -> list[clean.PairCandidate]:
-        return clean.find_dng_jpg_pairs(directory)
+    def scan(
+        self, directory: Path, reporter: QtProgressReporter, cancel: CancelToken
+    ) -> list[clean.PairCandidate]:
+        return clean.find_dng_jpg_pairs(directory, reporter=reporter, is_cancelled=cancel)
 
     def row_for(self, candidate: clean.PairCandidate) -> Sequence[str]:
         return (str(candidate.jpg), candidate.raw.name, humanize.naturalsize(candidate.size))
@@ -468,7 +495,9 @@ class _PairsSection(_CleanSection[clean.PairCandidate]):
     def delete(
         self, directory: Path, candidates: list[clean.PairCandidate], reporter: QtProgressReporter
     ) -> OperationResult:
-        return clean.clean_dng_jpg_pairs(directory, delete=True, reporter=reporter)
+        return clean.clean_dng_jpg_pairs(
+            directory, candidates=candidates, delete=True, reporter=reporter
+        )
 
 
 class CleanView:

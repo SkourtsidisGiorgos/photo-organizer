@@ -5,8 +5,8 @@ and :func:`~photorganizer.core.importer.execute_import` run on a :class:`Worker`
 UI thread. Scan hashes the source (the slow, honest phase — progress tracks bytes) and shows a
 preview table with one row per source file: filename, taken date (flagged when low-confidence),
 destination folder, and classification. Import only ever copies the ``new`` rows; the source is
-never written to, which the completion banner says explicitly so the owner knows it is safe to
-reformat the card.
+never written to. The result says whether the card may be formatted, and lists every file on it
+that is not in the library.
 """
 
 from __future__ import annotations
@@ -20,12 +20,16 @@ import humanize
 from PySide6.QtCore import QObject, Signal
 
 from photorganizer.core.importer import (
+    FailedImport,
     ImportPlan,
     ImportPlanItem,
     ImportResult,
     execute_import,
+    is_source_fully_imported,
     plan_import,
 )
+from photorganizer.core.scan import describe_types
+from photorganizer.core.templates import DEFAULT_TEMPLATE
 from photorganizer.gui.views.settings import SettingsKey, SettingsStore
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import DuplicatePolicy, OperationResult
@@ -37,7 +41,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_PREVIEW_COLUMNS = ("Source", "Taken", "Destination (YEAR/MM)", "Status")
+_PREVIEW_COLUMNS = ("Source", "Taken", "Destination", "Status")
 
 _STATUS_LABELS: dict[str, str] = {
     "new": "New",
@@ -182,7 +186,7 @@ class ImportView:
         summary_layout.addWidget(self.summary_label)
 
         self.failed_list = QTableWidget(0, 2)
-        self.failed_list.setHorizontalHeaderLabels(["Failed file", "Error"])
+        self.failed_list.setHorizontalHeaderLabels(["Not in the library", "Why"])
         self.failed_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.failed_list.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         polish_table(self.failed_list)
@@ -190,6 +194,11 @@ class ImportView:
         summary_layout.addWidget(self.failed_list)
 
         root.addWidget(summary_box)
+
+        # A plan is only good for the folders and options it was made with.
+        self.source_edit.textChanged.connect(self._forget_plan)
+        self.library_edit.textChanged.connect(self._forget_plan)
+        self.duplicate_combo.currentIndexChanged.connect(self._forget_plan)
 
     # --- UI helpers -----------------------------------------------------------------------
 
@@ -234,6 +243,17 @@ class ImportView:
             not running and self._plan is not None and bool(self._plan.new_items)
         )
         self.cancel_btn.setEnabled(running)
+        for control in (
+            self.source_edit,
+            self.library_edit,
+            self.recent_combo,
+            self.duplicate_combo,
+        ):
+            control.setEnabled(not running)
+
+    def _forget_plan(self) -> None:
+        self._plan = None
+        self.import_btn.setEnabled(False)
 
     # --- Scan -------------------------------------------------------------------------------
 
@@ -270,11 +290,17 @@ class ImportView:
         logger.info("Scanning %s against library %s…", source, library)
         self._shell.set_status("Scanning…")
 
+        template = self._store.get_str(SettingsKey.ORGANIZE_TEMPLATE) or DEFAULT_TEMPLATE
         captured: list[ImportPlan] = []
 
         def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
             imp_plan = plan_import(
-                source, library, duplicate_policy=policy, progress=rep, is_cancelled=cancel
+                source,
+                library,
+                duplicate_policy=policy,
+                template=template,
+                progress=rep,
+                is_cancelled=cancel,
             )
             captured.append(imp_plan)
             return OperationResult(processed=len(imp_plan.items))
@@ -287,16 +313,20 @@ class ImportView:
         self._start_worker(job, on_done, drive_progress=True)
 
     def _set_plan(self, imp_plan: ImportPlan) -> None:
+        self._show_not_imported(imp_plan, [])
+        self._fill_table(imp_plan.items)
+        if not imp_plan.complete:
+            self._forget_plan()
+            self.summary_label.setText("The scan was stopped before the end. Scan again to import.")
+            return
         self._plan = imp_plan
-        self.failed_list.setVisible(False)
-        self.failed_list.setRowCount(0)
 
         if not imp_plan.items:
-            self.table.setRowCount(0)
-            self.summary_label.setText("No supported photos or videos found in this source.")
+            self.summary_label.setText(
+                "No supported photos or videos found in this source."
+                + self._left_behind_note(imp_plan)
+            )
             return
-
-        self._fill_table(imp_plan.items)
         self._update_summary(imp_plan)
 
     def _fill_table(self, items: list[ImportPlanItem]) -> None:
@@ -307,7 +337,7 @@ class ImportView:
             taken = item.taken.strftime("%Y-%m-%d %H:%M:%S")
             if item.date_source in ("filesystem", "now"):
                 taken += " ⚠ low confidence"
-            dest_text = f"{item.taken.year}/{item.taken.month:02d}/{item.dest.name}"
+            dest_text = self._destination_text(item)
             cells = (
                 item.source.name,
                 taken,
@@ -323,7 +353,44 @@ class ImportView:
             f"{counts['new']} new ({humanize.naturalsize(imp_plan.new_bytes)}) · "
             f"{counts['already_imported']} already in library · "
             f"{counts['duplicate_in_source']} duplicate(s) on source"
+            + (
+                ". Everything on the source is already in the library."
+                if is_source_fully_imported(imp_plan, ImportResult())
+                else self._left_behind_note(imp_plan)
+            )
         )
+
+    def _destination_text(self, item: ImportPlanItem) -> str:
+        """Where the file goes, relative to the library."""
+        library = Path(self.library_edit.text().strip())
+        try:
+            return item.dest.relative_to(library).as_posix()
+        except ValueError:
+            return str(item.dest)
+
+    def _left_behind_note(self, imp_plan: ImportPlan) -> str:
+        notes = []
+        if imp_plan.unsupported:
+            notes.append(
+                f" {len(imp_plan.unsupported)} file(s) are not photos or videos and won't be "
+                f"imported: {describe_types(imp_plan.unsupported)}."
+            )
+        if imp_plan.scan_failures:
+            notes.append(f" {len(imp_plan.scan_failures)} file(s)/folder(s) could not be read.")
+        return "".join(notes)
+
+    def _show_not_imported(self, imp_plan: ImportPlan, failed: list[FailedImport]) -> None:
+        """List every file that is on the source but not in the library, with the reason."""
+        from PySide6.QtWidgets import QTableWidgetItem
+
+        rows = [(f.source, f.error) for f in failed]
+        rows += [(path, "Could not be read") for path in imp_plan.scan_failures]
+        rows += [(path, "Not a photo or video") for path in imp_plan.unsupported]
+        self.failed_list.setRowCount(len(rows))
+        for row, (path, reason) in enumerate(rows):
+            self.failed_list.setItem(row, 0, QTableWidgetItem(str(path)))
+            self.failed_list.setItem(row, 1, QTableWidgetItem(reason))
+        self.failed_list.setVisible(bool(rows))
 
     # --- Import -----------------------------------------------------------------------------
 
@@ -351,36 +418,43 @@ class ImportView:
             )
 
         def on_done(_result: object) -> None:
-            self._show_import_summary(captured[0])
+            self._show_import_summary(imp_plan, captured[0])
+            self._forget_plan()  # done; importing more needs a new scan
             self._shell.set_status("Done")
             self._finish_worker()
 
         self._start_worker(job, on_done, drive_progress=True)
 
-    def _show_import_summary(self, result: ImportResult) -> None:
-        from PySide6.QtWidgets import QTableWidgetItem
-
+    def _show_import_summary(self, imp_plan: ImportPlan, result: ImportResult) -> None:
         speed = (
             humanize.naturalsize(result.average_speed_bps) + "/s"
             if result.duration_seconds > 0
             else "—"
         )
-        failure_note = (
-            f" ⚠ {result.failed} failed" if result.failed else ""
-        )
+        failure_note = f" ⚠ {result.failed} failed" if result.failed else ""
+        if is_source_fully_imported(imp_plan, result):
+            verdict = (
+                "Everything on the source is in the library, verified by checksum. "
+                "Sync your backup drive before formatting the source."
+            )
+        else:
+            reasons = []
+            if result.cancelled:
+                reasons.append("the import was stopped early")
+            if result.failed:
+                reasons.append(f"{result.failed} file(s) failed")
+            if imp_plan.left_behind:
+                reasons.append(f"{len(imp_plan.left_behind)} file(s) were not imported")
+            why = "; ".join(reasons) or "not everything was checked"
+            verdict = f"⚠ Do NOT format the source yet: {why}."
         self.summary_label.setText(
             f"Imported {result.imported}, {result.skipped_already_present} already present, "
             f"{result.skipped_source_duplicate} source duplicate(s){failure_note} — "
             f"{humanize.naturalsize(result.total_bytes)} in "
             f"{humanize.naturaldelta(result.duration_seconds)} ({speed}). "
-            "Source not modified — safe to format after checking the result."
+            f"Source not modified. {verdict}"
         )
-
-        self.failed_list.setRowCount(len(result.failed_files))
-        for row, failure in enumerate(result.failed_files):
-            self.failed_list.setItem(row, 0, QTableWidgetItem(str(failure.source)))
-            self.failed_list.setItem(row, 1, QTableWidgetItem(failure.error))
-        self.failed_list.setVisible(bool(result.failed_files))
+        self._show_not_imported(imp_plan, result.failed_files)
 
     # --- Worker lifecycle -----------------------------------------------------------------
 
@@ -395,11 +469,13 @@ class ImportView:
         worker = Worker(job, reporter)
         self._worker = worker
 
-        worker.finished.connect(on_done)
-        worker.failed.connect(self._on_failed)
-        if drive_progress:
-            reporter.started.connect(self._on_started)
-            reporter.progress.connect(self._on_progress)
+        worker.deliver_to(
+            self.widget,
+            on_done,
+            self._on_failed,
+            on_started=self._on_started if drive_progress else None,
+            on_progress=self._on_progress if drive_progress else None,
+        )
 
         self._set_running(True)
         worker.start()
@@ -417,9 +493,10 @@ class ImportView:
         self._finish_worker()
 
     def _finish_worker(self) -> None:
-        if self._worker is not None:
-            self._worker.wait(2000)
+        if self._worker is not None and self._worker.is_cancelled():
+            self._shell.set_status("Cancelled")
         self._worker = None
+        self._shell.clear_progress()
         self._set_running(False)
         self.signals.job_finished.emit()
 

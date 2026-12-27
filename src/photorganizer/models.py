@@ -1,9 +1,4 @@
-"""Typed data models shared across the core, CLI, and GUI layers.
-
-The supported-format sets are ported verbatim from the legacy
-``photo_organizer.py.PhotoOrganizer.__init__`` so the rewrite organizes exactly the same
-files the old tool did.
-"""
+"""Typed data models shared across the core, CLI, and GUI layers."""
 
 from __future__ import annotations
 
@@ -13,11 +8,30 @@ from enum import Enum
 from pathlib import Path
 from typing import Literal
 
-# --- Supported formats (ported verbatim from the legacy organizer) -------------------
+# --- Supported formats ----------------------------------------------------------------
+#
+# A superset of what the legacy tool handled. Being listed here means "this is a photo or
+# video: scan, date, organize, and import it" — not that every feature can decode it (e.g. a
+# HEIC thumbnail falls back to a placeholder when Pillow has no HEIF plugin).
 
-IMAGE_FORMATS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".tiff", ".bmp", ".gif"})
-RAW_FORMATS: frozenset[str] = frozenset({".dng", ".raw", ".cr2", ".nef", ".arw"})
-VIDEO_FORMATS: frozenset[str] = frozenset({".mov", ".mp4", ".avi"})
+IMAGE_FORMATS: frozenset[str] = frozenset(
+    {
+        ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".tiff", ".tif", ".bmp", ".gif",
+        ".webp", ".heic", ".heif", ".avif",
+    }
+)  # fmt: skip
+RAW_FORMATS: frozenset[str] = frozenset(
+    {
+        ".dng", ".raw", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".srf", ".sr2",
+        ".orf", ".rw2", ".raf", ".pef", ".srw", ".x3f", ".3fr", ".gpr",
+    }
+)  # fmt: skip
+VIDEO_FORMATS: frozenset[str] = frozenset(
+    {
+        ".mov", ".mp4", ".m4v", ".avi", ".3gp", ".3g2", ".mkv", ".webm", ".mts", ".m2ts",
+        ".mpg", ".mpeg", ".wmv",
+    }
+)  # fmt: skip
 
 #: Every suffix the app will scan/organize, lower-cased and dot-prefixed.
 SUPPORTED: frozenset[str] = IMAGE_FORMATS | RAW_FORMATS | VIDEO_FORMATS
@@ -55,9 +69,10 @@ class DuplicatePolicy(Enum):
 
 
 #: Where a resolved capture date came from — useful for flagging low-confidence dates.
-#: ``"xmp"`` (prompt 09) is a same-basename ``.xmp`` sidecar, read between exiftool and
-#: filesystem in the fallback chain; low confidence remains exactly ``{"filesystem", "now"}``.
-DateSource = Literal["exif", "exiftool", "xmp", "filesystem", "now"]
+#: ``"xmp"`` (prompt 09) is a same-basename ``.xmp`` sidecar; ``"filename"`` is a timestamp
+#: embedded in the name (``IMG-20190615-WA0001.jpg``). Both sit between exiftool and filesystem
+#: in the fallback chain; low confidence remains exactly ``{"filesystem", "now"}``.
+DateSource = Literal["exif", "exiftool", "xmp", "filename", "filesystem", "now"]
 
 #: The concrete action planned/performed for a single file.
 FileAction = Literal["copy", "move", "skip"]
@@ -119,6 +134,8 @@ class OperationResult:
     #: Trash operation id, set when this result's deletions were routed through the trash
     #: (see ``core/trash.py``) — lets a frontend print/wire the exact undo command.
     operation_id: str | None = None
+    #: The run was stopped before it was finished; the counts cover only what was done.
+    cancelled: bool = False
 
     @property
     def average_speed_bps(self) -> float:

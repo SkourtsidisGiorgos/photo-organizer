@@ -27,6 +27,7 @@ from PySide6.QtCore import QObject, Signal
 from photorganizer.core import index as index_module
 from photorganizer.core import stats as stats_core
 from photorganizer.core.stats import Inventory, LibraryReport
+from photorganizer.events import NULL_REPORTER, log_and_report
 from photorganizer.gui.views.settings import SettingsKey, SettingsStore
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import OperationResult
@@ -243,8 +244,7 @@ class DashboardView:
         if not report.complete:
             source_note += " (incomplete — cancelled)"
         self.source_label.setText(
-            f"Source: {source_note}. Generated "
-            f"{report.generated_at.strftime('%Y-%m-%d %H:%M:%S')}."
+            f"Source: {source_note}. Generated {report.generated_at.strftime('%Y-%m-%d %H:%M:%S')}."
         )
 
         self._tile_values["files"].setText(f"{inv.total_files:,}")
@@ -409,10 +409,11 @@ class DashboardView:
                 processed=result.processed, failed=result.failed, total_bytes=result.total_bytes
             )
 
-        def on_done(_result: object) -> None:
-            logger.info("Index update complete.")
-            self._finish_worker()
-            self._on_refresh()
+        def on_done(result: object) -> None:
+            assert isinstance(result, OperationResult)
+            self._after_index_job(
+                f"Index update: {result.processed} file(s) read, {result.failed} unreadable."
+            )
 
         self._start_worker(job, on_done, drive_progress=True)
 
@@ -431,12 +432,24 @@ class DashboardView:
                 skipped=result.skipped,
             )
 
-        def on_done(_result: object) -> None:
-            logger.info("Verify complete.")
-            self._finish_worker()
-            self._on_refresh()
+        def on_done(result: object) -> None:
+            assert isinstance(result, OperationResult)
+            self._after_index_job(
+                f"Verify: {result.processed} file(s) intact, {result.failed} corrupted or "
+                f"unreadable, {result.skipped} skipped."
+            )
 
         self._start_worker(job, on_done, drive_progress=True)
+
+    def _after_index_job(self, summary: str) -> None:
+        """Report an index job, then show the new numbers unless the user cancelled it."""
+        cancelled = self._worker is not None and self._worker.is_cancelled()
+        log_and_report(logger, NULL_REPORTER, logging.INFO, summary)
+        self._finish_worker()
+        if cancelled:
+            self.signals.job_finished.emit()
+        else:
+            self._on_refresh()
 
     # --- Export --------------------------------------------------------------------------
 
@@ -470,11 +483,13 @@ class DashboardView:
         reporter = QtProgressReporter()
         worker = Worker(job, reporter)
         self._worker = worker
-        worker.finished.connect(on_done)
-        worker.failed.connect(self._on_failed)
-        if drive_progress:
-            reporter.started.connect(self._on_started)
-            reporter.progress.connect(self._on_progress)
+        worker.deliver_to(
+            self.widget,
+            on_done,
+            self._on_failed,
+            on_started=self._on_started if drive_progress else None,
+            on_progress=self._on_progress if drive_progress else None,
+        )
         self._set_running(True)
         worker.start()
 
@@ -495,9 +510,10 @@ class DashboardView:
         self._finish_worker()
 
     def _finish_worker(self) -> None:
-        if self._worker is not None:
-            self._worker.wait(2000)
+        if self._worker is not None and self._worker.is_cancelled():
+            self._shell.set_status("Cancelled")
         self._worker = None
+        self._shell.clear_progress()
         self._set_running(False)
 
     def _on_cancel(self) -> None:

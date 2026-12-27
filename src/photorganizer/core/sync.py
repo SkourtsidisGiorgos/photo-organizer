@@ -6,13 +6,18 @@ drift. Equality is decided by **content** (size + checksum from the prompt-01 in
 never by mtime, because the drives may sit on filesystems with different timestamp
 precision (ext4 vs NTFS/exFAT).
 
-Follows the project's plan/execute split: :func:`compare` and :func:`plan` are pure
-(no writes); :func:`execute` is the only function that touches destination files.
-Every copy lands via a temp file that is fsynced, re-hashed against the source digest,
-and only then atomically renamed into place — a failed verify never disturbs the
-existing destination file. Nothing is ever hard-deleted: mirror-mode removals are routed
-through the managed trash (:mod:`photorganizer.core.trash`), the same mechanism dedupe and
-the cleaners use, so a mirror run is undoable exactly like any other destructive operation.
+Follows the project's plan/execute split: :func:`compare` and :func:`plan` never touch a photo;
+:func:`execute` is the only function that does. Every copy goes through
+:func:`photorganizer.core.fileops.copy_verified`, and nothing is ever hard-deleted: files a
+mirror run removes, and old versions it overwrites, go to the managed trash
+(:mod:`photorganizer.core.trash`), so a sync is undoable like any other destructive operation.
+
+The purpose of all this is to survive a failing disk, so the engine is built around one rule:
+**absence of evidence is not evidence of absence.** A file or folder that can't be read is
+``unreadable`` — never "missing", never "identical", and never a reason to remove or overwrite
+the other drive's copy. A plan that looks like a mistake (an empty source, mass removal, a
+mirror running backwards) lists its :attr:`~SyncPlan.risks`, and :func:`execute` refuses it
+until the caller explicitly accepts them.
 """
 
 from __future__ import annotations
@@ -20,18 +25,19 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import shutil
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, get_args
 
-from photorganizer.core import index, trash
+from photorganizer.core import index, library, trash
+from photorganizer.core.fileops import VerifyFailedError, check_free_space, copy_verified
 from photorganizer.core.index import CancellableToken, IndexDB, IndexEntry
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
-from photorganizer.models import OperationResult
+from photorganizer.models import MediaKind, OperationResult
 
 logger = logging.getLogger(__name__)
 
@@ -40,25 +46,59 @@ logger = logging.getLogger(__name__)
 _TMP_SUFFIX: Final = ".psync-tmp"
 
 #: How every relative path in a diff is classified.
+#:
+#: * ``moved`` — the same content on both drives under a different path (re-foldered/renamed);
+#: * ``deleted_in_a``/``deleted_in_b`` — on one drive only because the user cleaned or
+#:   deduplicated it away on the other, as opposed to a copy that never happened;
+#: * ``unreadable`` — exists on at least one side but can't be read there.
 DiffStatus = Literal[
-    "identical", "missing_in_b", "missing_in_a", "mismatch", "corrupt_a", "corrupt_b"
+    "identical",
+    "missing_in_b",
+    "missing_in_a",
+    "mismatch",
+    "corrupt_a",
+    "corrupt_b",
+    "unreadable",
+    "moved",
+    "deleted_in_a",
+    "deleted_in_b",
 ]
 
 SyncMode = Literal["mirror", "additive"]
 
-#: Per-file decision supplied by the caller for mismatches/corruption.
+#: Per-file decision supplied by the caller: which drive is right about this file. For a moved
+#: file that means whose location wins; for a deleted one, whether the deletion does.
 Resolution = Literal["keep_a", "keep_b", "skip"]
 
+#: Whose folder arrangement wins for *all* moved files.
+Layout = Literal["keep_a", "keep_b"]
+
+#: What to do with *all* files deleted on one drive only: remove them from the other drive too,
+#: or bring them back.
+DeletionPolicy = Literal["apply", "restore"]
+
 #: What execute() will do for one plan item.
-SyncAction = Literal["copy", "overwrite", "quarantine", "needs_decision", "skip"]
+SyncAction = Literal["copy", "overwrite", "move", "quarantine", "needs_decision", "skip"]
+
+#: Removing at least this many files *and* this share of B is treated as a likely mistake.
+_MASS_REMOVAL_MIN_FILES: Final = 20
+_MASS_REMOVAL_FRACTION: Final = 0.10
 
 
-class InsufficientSpaceError(RuntimeError):
-    """The destination drive lacks the free space the plan requires."""
+class SyncRootError(ValueError):
+    """The two roots can't be synced with each other (same folder, nested, or not there)."""
 
 
-class _VerifyFailed(Exception):
-    """Copied bytes did not hash to the source digest."""
+class RiskyPlanError(RuntimeError):
+    """The plan looks like a mistake and the caller has not accepted :attr:`risks`."""
+
+    def __init__(self, risks: Sequence[str]) -> None:
+        super().__init__(" ".join(risks))
+        self.risks = list(risks)
+
+
+class _ChangedSinceCompareError(Exception):
+    """A file is no longer what the plan was made for."""
 
 
 # --- Diff models ---------------------------------------------------------------------
@@ -80,12 +120,19 @@ class FileState:
 
 @dataclass(frozen=True, slots=True)
 class DiffEntry:
-    """Classification of a single relative path across two library roots."""
+    """Classification of a single relative path across two library roots.
+
+    ``a``/``b`` are ``None`` when the file is absent *or unreadable* on that side.
+    """
 
     relative_path: str
     status: DiffStatus
     a: FileState | None
     b: FileState | None
+    #: For ``moved`` entries, where the file is on B (``relative_path`` is where it is on A).
+    path_in_b: str | None = None
+    #: For ``unreadable`` entries, which side(s) could not be read: ``"A"``, ``"B"``, ``"AB"``.
+    unreadable_on: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +163,12 @@ class LibraryDiff:
     entries: list[DiffEntry] = field(default_factory=list)
     case_conflicts: list[CaseConflict] = field(default_factory=list)
     complete: bool = True
+    #: Folders that could not be listed. Files below them are missing from ``entries`` unless
+    #: the other drive has them, so an empty-looking diff can still be hiding something.
+    unreadable_dirs_a: list[str] = field(default_factory=list)
+    unreadable_dirs_b: list[str] = field(default_factory=list)
+    #: A was last mirrored *from* B, so mirroring A onto B would run backwards.
+    mirrors_backwards: bool = False
 
     def by_status(self, status: DiffStatus) -> list[DiffEntry]:
         """All entries with the given classification."""
@@ -124,24 +177,19 @@ class LibraryDiff:
     @property
     def counts(self) -> dict[DiffStatus, int]:
         """Entry count per classification (zero-count classes included)."""
-        result: dict[DiffStatus, int] = {
-            "identical": 0,
-            "missing_in_b": 0,
-            "missing_in_a": 0,
-            "mismatch": 0,
-            "corrupt_a": 0,
-            "corrupt_b": 0,
-        }
+        result: dict[DiffStatus, int] = dict.fromkeys(get_args(DiffStatus), 0)
         for entry in self.entries:
             result[entry.status] += 1
         return result
 
     @property
     def is_identical(self) -> bool:
-        """True iff the compare completed and found no differences of any kind."""
+        """True iff everything on both drives was read and is the same, path for path."""
         return (
             self.complete
             and not self.case_conflicts
+            and not self.unreadable_dirs_a
+            and not self.unreadable_dirs_b
             and all(e.status == "identical" for e in self.entries)
         )
 
@@ -156,6 +204,10 @@ class SyncPlanItem:
     ``copy``/``overwrite`` items carry the source's digest so execute can verify the
     copied bytes without consulting the index again. ``needs_decision`` items have no
     roots — they are inert until the caller re-plans with a resolution.
+
+    ``replaces`` is the file an overwrite, move or quarantine displaces, as seen by compare;
+    execute refuses to touch it if it has changed since. ``move`` items rename
+    ``moved_from`` to ``relative_path`` within ``dest_root``.
     """
 
     relative_path: str
@@ -166,6 +218,8 @@ class SyncPlanItem:
     expected_digest: bytes | None
     reason: DiffStatus
     resolution: Resolution | None = None
+    replaces: FileState | None = None
+    moved_from: str | None = None
 
 
 @dataclass(slots=True)
@@ -177,6 +231,9 @@ class SyncPlan:
     root_b: Path
     items: list[SyncPlanItem] = field(default_factory=list)
     case_conflicts: list[CaseConflict] = field(default_factory=list)
+    #: Plain-language reasons this plan may be a mistake. Non-empty means :func:`execute`
+    #: refuses to run it without ``accept_risks=True``.
+    risks: list[str] = field(default_factory=list)
 
     @property
     def needs_decision(self) -> list[SyncPlanItem]:
@@ -212,6 +269,7 @@ class SyncReport:
 
     copied: int = 0
     overwritten: int = 0
+    moved: int = 0
     quarantined: int = 0
     skipped: int = 0
     needs_decision: int = 0
@@ -220,7 +278,11 @@ class SyncReport:
     cancelled: bool = False
     duration_seconds: float = 0.0
     failed_files: list[FailedSync] = field(default_factory=list)
+    #: Files left alone because one side can't be read. The drives still differ on these.
+    unreadable: int = 0
     quarantine_dir: Path | None = None
+    #: ``(library root, operation id)`` of every trash operation this run created.
+    trash_operations: list[tuple[Path, str]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -237,20 +299,38 @@ class VerifyIdenticalReport:
     mismatched: list[str] = field(default_factory=list)
     corrupt_a: list[str] = field(default_factory=list)
     corrupt_b: list[str] = field(default_factory=list)
+    #: Files and folders (the latter with a trailing ``/``) that could not be read.
+    unreadable: list[str] = field(default_factory=list)
+    #: ``(path on A, path on B)`` of files both drives have, in different places.
+    moved: list[tuple[str, str]] = field(default_factory=list)
+    deleted_in_a: list[str] = field(default_factory=list)
+    deleted_in_b: list[str] = field(default_factory=list)
     case_conflicts: list[CaseConflict] = field(default_factory=list)
     complete: bool = True
     duration_seconds: float = 0.0
 
     @property
-    def is_identical(self) -> bool:
-        return (
-            self.complete
-            and not self.missing_in_a
-            and not self.missing_in_b
-            and not self.mismatched
-            and not self.corrupt_a
-            and not self.corrupt_b
+    def difference_count(self) -> int:
+        """How many paths are not confirmed identical."""
+        return sum(
+            len(paths)
+            for paths in (
+                self.missing_in_a,
+                self.missing_in_b,
+                self.mismatched,
+                self.corrupt_a,
+                self.corrupt_b,
+                self.unreadable,
+                self.moved,
+                self.deleted_in_a,
+                self.deleted_in_b,
+                self.case_conflicts,
+            )
         )
+
+    @property
+    def is_identical(self) -> bool:
+        return self.complete and self.difference_count == 0
 
 
 # --- Compare ---------------------------------------------------------------------------
@@ -272,14 +352,17 @@ def _state_from(entry: IndexEntry | None, actual_digest: bytes | None) -> FileSt
 
 
 def _find_case_conflicts(paths_a: set[str], paths_b: set[str]) -> list[CaseConflict]:
-    """Group paths that collide when case is folded (unsafe on NTFS/exFAT)."""
+    """Group paths that collide when case is folded (unsafe on NTFS/exFAT).
+
+    If both drives already hold the same set of variants there is nothing to clobber.
+    """
     by_fold: dict[str, set[str]] = {}
     for rel in paths_a | paths_b:
         by_fold.setdefault(rel.casefold(), set()).add(rel)
 
     conflicts = []
     for variants in by_fold.values():
-        if len(variants) > 1:
+        if len(variants) > 1 and variants & paths_a != variants & paths_b:
             ordered = tuple(sorted(variants))
             conflicts.append(
                 CaseConflict(
@@ -290,6 +373,99 @@ def _find_case_conflicts(paths_a: set[str], paths_b: set[str]) -> list[CaseConfl
             )
     conflicts.sort(key=lambda c: c.variants)
     return conflicts
+
+
+def _check_roots(root_a: Path, root_b: Path) -> None:
+    """Refuse pairs that can't be two independent copies of a library."""
+    for root in (root_a, root_b):
+        if not root.is_dir():
+            raise SyncRootError(f"Not a folder: {root} — is the drive connected?")
+    if root_a.samefile(root_b):
+        raise SyncRootError(
+            f"{root_a} and {root_b} are the same folder. Comparing it with itself would always "
+            f"say 'identical' without there being a second copy."
+        )
+    a, b = root_a.resolve(), root_b.resolve()
+    if a.is_relative_to(b) or b.is_relative_to(a):
+        raise SyncRootError(f"One folder is inside the other: {root_a} and {root_b}")
+
+
+@dataclass(slots=True)
+class _Side:
+    """Everything compare() learned about one library."""
+
+    root: Path
+    entries: dict[str, IndexEntry] = field(default_factory=dict)
+    corrupt: dict[str, bytes] = field(default_factory=dict)
+    unreadable_files: set[str] = field(default_factory=set)
+    unreadable_dirs: list[str] = field(default_factory=list)
+
+    def is_unreadable(self, rel: str) -> bool:
+        return rel in self.unreadable_files or any(
+            rel.startswith(f"{folder}/") for folder in self.unreadable_dirs
+        )
+
+    def state(self, rel: str) -> FileState | None:
+        if self.is_unreadable(rel):
+            return None
+        return _state_from(self.entries.get(rel), self.corrupt.get(rel))
+
+
+def _examine(
+    root: Path, *, deep_verify: bool, progress: ProgressReporter, token: CancellableToken
+) -> _Side:
+    """Bring one library's index up to date and collect what could not be read."""
+    side = _Side(root)
+    log_and_report(logger, progress, logging.INFO, f"Refreshing index: {root}")
+    update_report = index.update(root, progress=progress, is_cancelled=token)
+    side.unreadable_files.update(update_report.failed_files)
+    side.unreadable_dirs = update_report.unreadable_dirs
+
+    if deep_verify and not token.is_cancelled():
+        log_and_report(logger, progress, logging.INFO, f"Deep-verifying: {root}")
+        verify_report = index.verify(root, progress=progress, is_cancelled=token)
+        side.corrupt = {c.relative_path: c.actual_digest for c in verify_report.corrupted_files}
+        side.unreadable_files.update(verify_report.unreadable_files)
+
+    side.entries = _load_entries(root)
+    return side
+
+
+def _pair_moves(only_a: Iterable[str], only_b: Iterable[str], a: _Side, b: _Side) -> dict[str, str]:
+    """Match files that exist under different paths by content: ``{path on A: path on B}``.
+
+    Copies with the same file name are paired first, so re-foldering a set of duplicates maps
+    each one to its obvious counterpart.
+    """
+    candidates: defaultdict[bytes, list[str]] = defaultdict(list)
+    for rel in sorted(only_b):
+        entry = b.entries[rel]
+        if entry.size > 0 and rel not in b.corrupt:
+            candidates[entry.digest].append(rel)
+
+    sources = [
+        rel
+        for rel in sorted(only_a)
+        if rel not in a.corrupt and a.entries[rel].digest in candidates
+    ]
+    moves: dict[str, str] = {}
+    for same_name in (True, False):
+        for rel in sources:
+            if rel in moves:
+                continue
+            options = candidates[a.entries[rel].digest]
+            match = next(
+                (
+                    c
+                    for c in options
+                    if not same_name or c.rpartition("/")[2] == rel.rpartition("/")[2]
+                ),
+                None,
+            )
+            if match is not None:
+                options.remove(match)
+                moves[rel] = match
+    return moves
 
 
 def compare(
@@ -310,54 +486,84 @@ def compare(
     *both* sides is classified ``corrupt_a`` — neither side is a safe repair source,
     so any resolution copies whatever bytes are currently on the other disk.
 
-    For more than two drives, call :func:`compare_many`.
+    Raises :class:`SyncRootError` for roots that can't be compared, and ``OSError`` if a root
+    itself can't be listed. For more than two drives, call :func:`compare_many`.
     """
     token = is_cancelled if is_cancelled is not None else index._null_token
+    _check_roots(root_a, root_b)
+    id_a, id_b = library.identify_pair(root_a, root_b)
 
-    for root in (root_a, root_b):
-        log_and_report(logger, progress, logging.INFO, f"Refreshing index: {root}")
-        index.update(root, progress=progress, is_cancelled=token)
+    a = _examine(root_a, deep_verify=deep_verify, progress=progress, token=token)
+    b = _examine(root_b, deep_verify=deep_verify, progress=progress, token=token)
 
-    corrupt_a: dict[str, bytes] = {}
-    corrupt_b: dict[str, bytes] = {}
-    if deep_verify and not token.is_cancelled():
-        for root, target in ((root_a, corrupt_a), (root_b, corrupt_b)):
-            log_and_report(logger, progress, logging.INFO, f"Deep-verifying: {root}")
-            verify_report = index.verify(root, progress=progress, is_cancelled=token)
-            target.update({c.relative_path: c.actual_digest for c in verify_report.corrupted_files})
+    diff = LibraryDiff(
+        root_a=root_a,
+        root_b=root_b,
+        complete=not token.is_cancelled(),
+        unreadable_dirs_a=a.unreadable_dirs,
+        unreadable_dirs_b=b.unreadable_dirs,
+        mirrors_backwards=id_a.mirror_of == id_b.library_id,
+    )
+    paths_a, paths_b = set(a.entries), set(b.entries)
+    all_paths = paths_a | paths_b | a.unreadable_files | b.unreadable_files
+    diff.case_conflicts = _find_case_conflicts(paths_a, paths_b)
+    conflicted = {v for c in diff.case_conflicts for v in c.variants}
 
-    entries_a = _load_entries(root_a)
-    entries_b = _load_entries(root_b)
+    unreadable = {rel for rel in all_paths if a.is_unreadable(rel) or b.is_unreadable(rel)}
+    only_a = paths_a - paths_b - unreadable
+    only_b = paths_b - paths_a - unreadable
+    moves = _pair_moves(only_a - conflicted, only_b - conflicted, a, b)
+    moved_away = set(moves.values())
+    deleted_a = trash.deleted_files(root_a)
+    deleted_b = trash.deleted_files(root_b)
 
-    diff = LibraryDiff(root_a=root_a, root_b=root_b, complete=not token.is_cancelled())
-    diff.case_conflicts = _find_case_conflicts(set(entries_a), set(entries_b))
-
-    for rel in sorted(set(entries_a) | set(entries_b)):
-        ea = entries_a.get(rel)
-        eb = entries_b.get(rel)
+    for rel in sorted(all_paths - moved_away):
+        ea, eb = a.entries.get(rel), b.entries.get(rel)
+        path_in_b: str | None = None
+        unreadable_on = ""
 
         status: DiffStatus
-        if rel in corrupt_a:
+        if rel in unreadable:
+            status = "unreadable"
+            unreadable_on = "A" * a.is_unreadable(rel) + "B" * b.is_unreadable(rel)
+        elif rel in a.corrupt:
             status = "corrupt_a"
-        elif rel in corrupt_b:
+        elif rel in b.corrupt:
             status = "corrupt_b"
-        elif ea is not None and eb is None:
-            status = "missing_in_b"
-        elif eb is not None and ea is None:
-            status = "missing_in_a"
+        elif rel in moves:
+            status = "moved"
+            path_in_b = moves[rel]
+        elif eb is None:
+            assert ea is not None
+            deleted = (rel, ea.digest.hex()) in deleted_b
+            status = "deleted_in_b" if deleted else "missing_in_b"
+        elif ea is None:
+            deleted = (rel, eb.digest.hex()) in deleted_a
+            status = "deleted_in_a" if deleted else "missing_in_a"
         else:
-            assert ea is not None and eb is not None
             status = "identical" if ea.digest == eb.digest else "mismatch"
 
         diff.entries.append(
             DiffEntry(
                 relative_path=rel,
                 status=status,
-                a=_state_from(ea, corrupt_a.get(rel)),
-                b=_state_from(eb, corrupt_b.get(rel)),
+                a=a.state(rel),
+                b=b.state(path_in_b or rel),
+                path_in_b=path_in_b,
+                unreadable_on=unreadable_on,
             )
         )
 
+    unreadable_total = len(unreadable) + len(a.unreadable_dirs) + len(b.unreadable_dirs)
+    if unreadable_total:
+        log_and_report(
+            logger,
+            progress,
+            logging.ERROR,
+            f"{unreadable_total} file(s)/folder(s) could not be read. They will not be synced, "
+            f"and the drives can't be called identical. This can be an early sign of a failing "
+            f"disk.",
+        )
     if not diff.complete:
         log_and_report(logger, progress, logging.WARNING, "Compare cancelled — diff is incomplete")
     return diff
@@ -385,34 +591,39 @@ def compare_many(
 
 def _transfer_item(
     entry: DiffEntry,
-    state: FileState,
-    source_root: Path,
-    dest_root: Path,
     *,
-    overwrite: bool,
+    to_b: bool,
+    root_a: Path,
+    root_b: Path,
     resolution: Resolution | None = None,
 ) -> SyncPlanItem:
-    """Build a copy/overwrite item, downgrading zero-byte sources to a reported skip."""
-    if state.size == 0:
-        return SyncPlanItem(
-            relative_path=entry.relative_path,
-            action="skip",
-            source_root=None,
-            dest_root=None,
-            size=0,
-            expected_digest=None,
-            reason=entry.status,
-            resolution=resolution,
+    """Build a copy/overwrite item from one side's bytes onto the other.
+
+    A zero-byte photo or video is a symptom, not content: it is reported as a skip, never
+    copied. So is a zero-byte anything if it would replace a file that has content.
+    """
+    winner, loser = (entry.a, entry.b) if to_b else (entry.b, entry.a)
+    source_root, dest_root = (root_a, root_b) if to_b else (root_b, root_a)
+    if winner is None:
+        side = "A" if to_b else "B"
+        raise ValueError(
+            f"Resolution {resolution!r} impossible for {entry.relative_path}: "
+            f"there is no readable copy on {side}"
         )
+    is_media = MediaKind.from_suffix(Path(entry.relative_path).suffix) is not None
+    if winner.size == 0 and (is_media or loser is not None):
+        return _inert_item(entry, "skip", resolution)
+    overwrite = loser is not None or entry.status == "unreadable"
     return SyncPlanItem(
         relative_path=entry.relative_path,
         action="overwrite" if overwrite else "copy",
         source_root=source_root,
         dest_root=dest_root,
-        size=state.size,
-        expected_digest=state.digest,
+        size=winner.size,
+        expected_digest=winner.digest,
         reason=entry.status,
         resolution=resolution,
+        replaces=loser,
     )
 
 
@@ -431,34 +642,126 @@ def _inert_item(
     )
 
 
+def _quarantine_item(
+    entry: DiffEntry, root: Path, state: FileState | None, resolution: Resolution | None = None
+) -> SyncPlanItem:
+    assert state is not None
+    return SyncPlanItem(
+        relative_path=entry.relative_path,
+        action="quarantine",
+        source_root=root,
+        dest_root=root,
+        size=state.size,
+        expected_digest=None,
+        reason=entry.status,
+        resolution=resolution,
+        replaces=state,
+    )
+
+
+def _move_item(entry: DiffEntry, winner: Resolution, root_a: Path, root_b: Path) -> SyncPlanItem:
+    """Rename the losing side's copy to where the winning side keeps it."""
+    assert entry.path_in_b is not None
+    if winner == "keep_a":
+        root, moved_from, target, state = root_b, entry.path_in_b, entry.relative_path, entry.b
+    else:
+        root, moved_from, target, state = root_a, entry.relative_path, entry.path_in_b, entry.a
+    assert state is not None
+    return SyncPlanItem(
+        relative_path=target,
+        action="move",
+        source_root=root,
+        dest_root=root,
+        size=state.size,
+        expected_digest=state.digest,
+        reason=entry.status,
+        resolution=winner,
+        replaces=state,
+        moved_from=moved_from,
+    )
+
+
 def _resolve_item(
     entry: DiffEntry, resolution: Resolution | None, root_a: Path, root_b: Path
 ) -> SyncPlanItem:
-    """Apply a caller-supplied resolution to a mismatch/corruption entry.
+    """Apply a caller-supplied resolution to an entry the engine won't decide by itself.
 
-    ``keep_a`` means A's current bytes win (copied/overwritten onto B), ``keep_b`` the
-    reverse. Without a resolution the entry stays ``needs_decision`` — corruption and
-    divergence are never auto-resolved in additive mode.
+    ``keep_a`` means A is right (its bytes, its location, or its absence win), ``keep_b`` the
+    reverse. Without one, divergence and corruption stay ``needs_decision``, while entries that
+    are safe to leave as they are (moved, deleted on one side, unreadable) are skipped.
     """
     if resolution is None:
+        if entry.status in ("moved", "deleted_in_a", "deleted_in_b", "unreadable"):
+            return _inert_item(entry, "skip")
         return _inert_item(entry, "needs_decision")
     if resolution == "skip":
         return _inert_item(entry, "skip", resolution)
-
-    if resolution == "keep_a":
-        winner, loser_root, source_root = entry.a, root_b, root_a
-        overwrite = entry.b is not None
-    else:
-        winner, loser_root, source_root = entry.b, root_a, root_b
-        overwrite = entry.a is not None
-    if winner is None:
-        raise ValueError(
-            f"Resolution {resolution!r} impossible for {entry.relative_path}: "
-            f"file does not exist on that side"
-        )
+    if entry.status == "moved":
+        return _move_item(entry, resolution, root_a, root_b)
+    if entry.status == "deleted_in_a" and resolution == "keep_a":
+        return _quarantine_item(entry, root_b, entry.b, resolution)
+    if entry.status == "deleted_in_b" and resolution == "keep_b":
+        return _quarantine_item(entry, root_a, entry.a, resolution)
     return _transfer_item(
-        entry, winner, source_root, loser_root, overwrite=overwrite, resolution=resolution
+        entry, to_b=resolution == "keep_a", root_a=root_a, root_b=root_b, resolution=resolution
     )
+
+
+def _mirror_item(
+    entry: DiffEntry, resolution: Resolution | None, diff: LibraryDiff, *, allow_delete: bool
+) -> SyncPlanItem:
+    """Plan one entry with A as the authority. An explicit per-file resolution still wins."""
+    if entry.status in ("missing_in_a", "deleted_in_a"):
+        if allow_delete and resolution in (None, "keep_a"):
+            return _quarantine_item(entry, diff.root_b, entry.b, resolution)
+        return _inert_item(entry, "skip", resolution)
+    if resolution is None and entry.status in (
+        "missing_in_b",
+        "deleted_in_b",
+        "mismatch",
+        "corrupt_b",
+        "moved",
+    ):
+        resolution = "keep_a"
+    return _resolve_item(entry, resolution, diff.root_a, diff.root_b)
+
+
+def _find_risks(result: SyncPlan, diff: LibraryDiff) -> list[str]:
+    """Reasons to believe this plan is not what the user wants."""
+    risks: list[str] = []
+    removals = [i for i in result.items if i.action == "quarantine"]
+
+    if result.mode == "mirror":
+        displacing = [i for i in result.items if i.action in ("overwrite", "move", "quarantine")]
+        if diff.mirrors_backwards and displacing:
+            risks.append(
+                f"This runs backwards: {diff.root_a} was last made as a mirror OF "
+                f"{diff.root_b}, not the other way round. The drives may have swapped mount "
+                f"points since."
+            )
+        unreadable_on_a = len(diff.unreadable_dirs_a) + sum(
+            1 for e in diff.entries if "A" in e.unreadable_on
+        )
+        if unreadable_on_a and removals:
+            risks.append(
+                f"{unreadable_on_a} file(s)/folder(s) on {diff.root_a} can't be read, so some "
+                f"of the {len(removals)} file(s) to be removed from {diff.root_b} may be the "
+                f"last good copy."
+            )
+
+    for root in (diff.root_a, diff.root_b):
+        count = sum(1 for i in removals if i.dest_root == root)
+        on_side = (e.b if root == diff.root_b else e.a for e in diff.entries)
+        total = sum(1 for state in on_side if state is not None)
+        if count and (
+            count == total
+            or (count >= _MASS_REMOVAL_MIN_FILES and count >= total * _MASS_REMOVAL_FRACTION)
+        ):
+            risks.append(
+                f"{count:,} of the {total:,} files on {root} would be moved to its trash. If "
+                f"that is unexpected, check that the other folder is the right one and complete."
+            )
+    return risks
 
 
 def plan(
@@ -467,21 +770,27 @@ def plan(
     *,
     allow_delete: bool = False,
     resolutions: Mapping[str, Resolution] | None = None,
+    layout: Layout | None = None,
+    deletions: DeletionPolicy | None = None,
 ) -> SyncPlan:
     """Turn a diff into an executable sync plan. Pure — touches no files.
 
     ``mirror`` makes B an exact copy of A: missing files are copied to B, mismatches
-    and corruption on B are overwritten from A, and B-only files are quarantined
-    (never deleted) when ``allow_delete=True``. A file corrupt on *A* is the one case
-    mirror does not auto-resolve — A is authoritative but its bytes are bad, so it
-    needs an explicit resolution (``keep_b`` repairs A from B).
+    and corruption on B are overwritten from A, files B keeps elsewhere are renamed, and
+    B-only files are quarantined (never deleted) when ``allow_delete=True``. A file corrupt on
+    *A* is the one case mirror does not auto-resolve — A is authoritative but its bytes are
+    bad, so it needs an explicit resolution (``keep_b`` repairs A from B).
 
     ``additive`` (default) copies missing files in both directions and touches
     nothing that exists; mismatches and corruption become ``needs_decision`` unless a
-    per-file resolution is supplied.
+    per-file resolution is supplied. Files the user deleted from one drive are *not* copied
+    back, and files that merely live in different folders are *not* copied again: both are
+    left alone unless resolved. ``deletions`` and ``layout`` resolve all of each kind at once
+    (``deletions`` has no effect in mirror mode, where A decides).
 
     Paths involved in case conflicts are excluded from execution and carried on the
-    plan for display. Zero-byte sources are reported as skips, never copied.
+    plan for display. Unreadable files are skipped unless explicitly resolved. Check
+    :attr:`SyncPlan.risks` before executing.
     """
     if not diff.complete:
         raise ValueError("Cannot plan from an incomplete (cancelled) diff; re-run compare()")
@@ -501,37 +810,29 @@ def plan(
         if entry.status == "identical" or entry.relative_path in conflicted:
             continue
         resolution = res.get(entry.relative_path)
+        if resolution is None:
+            if entry.status == "moved":
+                resolution = layout
+            elif mode == "additive" and deletions is not None:
+                if entry.status == "deleted_in_a":
+                    resolution = "keep_a" if deletions == "apply" else "keep_b"
+                elif entry.status == "deleted_in_b":
+                    resolution = "keep_b" if deletions == "apply" else "keep_a"
 
-        if entry.status == "missing_in_b":
-            assert entry.a is not None
-            item = _transfer_item(entry, entry.a, diff.root_a, diff.root_b, overwrite=False)
-        elif entry.status == "missing_in_a":
-            if mode == "additive":
-                assert entry.b is not None
-                item = _transfer_item(entry, entry.b, diff.root_b, diff.root_a, overwrite=False)
-            elif allow_delete:
-                assert entry.b is not None
-                item = SyncPlanItem(
-                    relative_path=entry.relative_path,
-                    action="quarantine",
-                    source_root=diff.root_b,
-                    dest_root=diff.root_b,
-                    size=entry.b.size,
-                    expected_digest=None,
-                    reason=entry.status,
-                )
-            else:
-                item = _inert_item(entry, "skip")
-        elif mode == "mirror" and entry.status in ("mismatch", "corrupt_b"):
-            # A is authoritative and its bytes are good — overwrite B, no decision needed.
-            assert entry.a is not None
-            item = _transfer_item(entry, entry.a, diff.root_a, diff.root_b, overwrite=True)
+        if mode == "mirror":
+            item = _mirror_item(entry, resolution, diff, allow_delete=allow_delete)
+        elif entry.status in ("missing_in_a", "missing_in_b"):
+            item = _transfer_item(
+                entry,
+                to_b=entry.status == "missing_in_b",
+                root_a=diff.root_a,
+                root_b=diff.root_b,
+            )
         else:
-            # mismatch/corruption needing a decision (all of additive, corrupt_a in mirror).
             item = _resolve_item(entry, resolution, diff.root_a, diff.root_b)
-
         result.items.append(item)
 
+    result.risks = _find_risks(result, diff)
     return result
 
 
@@ -550,98 +851,180 @@ def _cleanup_stale_tmp(root: Path) -> int:
     return removed
 
 
-def _check_free_space(sync_plan: SyncPlan) -> None:
-    """Fail early if any destination lacks room for the bytes headed its way."""
-    for root in (sync_plan.root_a, sync_plan.root_b):
-        needed = sync_plan.bytes_into(root)
-        if needed == 0:
-            continue
-        free = shutil.disk_usage(root).free
-        if free < needed:
-            raise InsufficientSpaceError(
-                f"Not enough free space on {root}: plan needs "
-                f"{needed:,} bytes but only {free:,} are free"
-            )
-
-
-def _fsync_dir(path: Path) -> None:
-    """Best-effort fsync of a directory (may be unsupported on FAT-family mounts)."""
-    with contextlib.suppress(OSError):
-        fd = os.open(path, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
-def _copy_verified(
-    source: Path, dest: Path, expected_digest: bytes, token: CancellableToken
-) -> None:
-    """Copy source→dest via a temp file: write, fsync, re-hash, atomic rename.
-
-    The re-hash reads the copied bytes back from disk and compares against the
-    source's digest, so a stale plan (source changed since compare) or a bad write
-    fails loudly instead of installing wrong bytes. On any failure the temp file is
-    removed and an existing destination file is left untouched.
-    """
-    tmp = dest.with_name(dest.name + _TMP_SUFFIX)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+def _check_unchanged(path: Path, expected: FileState) -> None:
+    """Refuse to displace a file that isn't the one the user saw in the compare."""
     try:
-        src_stat = source.stat()
-        with source.open("rb") as fsrc, tmp.open("wb") as fdst:
-            while True:
-                if token.is_cancelled():
-                    raise index._Cancelled()
-                chunk = fsrc.read(index._CHUNK_SIZE)
-                if not chunk:
-                    break
-                fdst.write(chunk)
-            fdst.flush()
-            os.fsync(fdst.fileno())
+        stat = path.stat()
+    except FileNotFoundError:
+        raise _ChangedSinceCompareError(
+            f"{path.name} disappeared since the compare; re-run compare"
+        ) from None
+    if stat.st_size != expected.size or stat.st_mtime_ns != expected.mtime_ns:
+        raise _ChangedSinceCompareError(
+            f"{path.name} was modified since the compare; left untouched, re-run compare"
+        )
 
-        actual = index._hash_file(tmp, token)
-        if actual != expected_digest:
-            raise _VerifyFailed(
-                f"Verification failed for {source.name}: copied bytes do not match the "
-                f"source checksum recorded at compare time (source changed or write error). "
-                f"Destination untouched; re-run compare + sync."
-            )
 
-        # Preserve the source timestamp; best effort (exFAT truncates precision).
-        with contextlib.suppress(OSError):
-            os.utime(tmp, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+class _Executor:
+    """State shared by the steps of one :func:`execute` run."""
 
-        tmp.replace(dest)
-        _fsync_dir(dest.parent)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    def __init__(
+        self,
+        report: SyncReport,
+        progress: ProgressReporter,
+        token: CancellableToken,
+        stack: contextlib.ExitStack[bool | None],
+    ) -> None:
+        self._report = report
+        self._progress = progress
+        self._token = token
+        self._stack = stack
+        self._dbs: dict[Path, IndexDB] = {}
+        self._sessions: dict[tuple[Path, str], trash.TrashSession] = {}
+
+    def _db(self, root: Path) -> IndexDB:
+        if root not in self._dbs:
+            index._ensure_index_dir(root)
+            self._dbs[root] = self._stack.enter_context(IndexDB(root))
+        return self._dbs[root]
+
+    def _trash(self, root: Path, kind: str, path: Path, state: FileState | None) -> None:
+        """Move ``path`` into this run's (single, undoable) ``kind`` operation on ``root``."""
+        key = (root, kind)
+        if key not in self._sessions:
+            self._sessions[key] = self._stack.enter_context(trash.TrashSession(root, kind))
+        session = self._sessions[key]
+        first = session.operation_id is None
+        session.send(path, checksum=state.digest.hex() if state is not None else None)
+        if first and session.manifest is not None:
+            self._report.trash_operations.append((root, session.manifest.operation_id))
+            if kind == "sync-quarantine":
+                self._report.quarantine_dir = session.manifest.operation_dir
+
+    def run(self, item: SyncPlanItem) -> None:
+        if item.action == "quarantine":
+            self._quarantine(item)
+        elif item.action == "move":
+            self._move(item)
+        else:
+            self._copy(item)
+
+    def _copy(self, item: SyncPlanItem) -> None:
+        assert item.source_root is not None and item.dest_root is not None
+        assert item.expected_digest is not None
+        source = item.source_root / item.relative_path
+        dest_root = item.dest_root
+        dest = dest_root / item.relative_path
+        overwrite = item.action == "overwrite"
+        if overwrite and item.replaces is not None:
+            _check_unchanged(dest, item.replaces)
+
+        copy_verified(
+            source,
+            dest,
+            tmp_suffix=_TMP_SUFFIX,
+            expected_digest=item.expected_digest,
+            token=self._token,
+            replace=overwrite,
+            before_replace=lambda old: self._trash(dest_root, "sync-overwrite", old, item.replaces),
+        )
+
+        stat = dest.stat()
+        now = datetime.now(UTC)
+        landed = IndexEntry(
+            relative_path=item.relative_path,
+            size=stat.st_size,
+            mtime_ns=stat.st_mtime_ns,
+            hash_algo=index._HASH_ALGORITHM,
+            digest=item.expected_digest,
+            hashed_at=now,
+            verified_at=now,
+        )
+        original = self._db(item.source_root).get(item.relative_path)
+        if original is not None and original.digest == item.expected_digest:
+            landed = replace(landed, taken_at=original.taken_at, date_source=original.date_source)
+        db = self._db(dest_root)
+        db.upsert(landed)
+        db.commit()
+
+        if overwrite:
+            self._report.overwritten += 1
+        else:
+            self._report.copied += 1
+        self._report.total_bytes += item.size
+        self._progress.on_file(dest, item.size)
+
+    def _move(self, item: SyncPlanItem) -> None:
+        assert item.dest_root is not None and item.moved_from is not None
+        assert item.replaces is not None
+        old = item.dest_root / item.moved_from
+        new = item.dest_root / item.relative_path
+        _check_unchanged(old, item.replaces)
+        if os.path.lexists(new):
+            raise FileExistsError(f"Destination already exists: {new}")
+        new.parent.mkdir(parents=True, exist_ok=True)
+        old.rename(new)
+
+        db = self._db(item.dest_root)
+        entry = db.get(item.moved_from)
+        if entry is not None:
+            db.upsert(replace(entry, relative_path=item.relative_path))
+            db.remove(item.moved_from)
+            db.commit()
+        # Tidy up folders the move emptied, but never the library itself.
+        for folder in old.parents:
+            if folder == item.dest_root:
+                break
+            try:
+                folder.rmdir()
+            except OSError:
+                break
+        self._report.moved += 1
+        self._progress.on_file(new, item.size)
+
+    def _quarantine(self, item: SyncPlanItem) -> None:
+        assert item.dest_root is not None and item.replaces is not None
+        victim = item.dest_root / item.relative_path
+        _check_unchanged(victim, item.replaces)
+        self._trash(item.dest_root, "sync-quarantine", victim, item.replaces)
+        db = self._db(item.dest_root)
+        db.remove(item.relative_path)
+        db.commit()
+        self._report.quarantined += 1
+        self._progress.on_file(victim, item.size)
 
 
 def execute(
     sync_plan: SyncPlan,
     *,
+    accept_risks: bool = False,
     progress: ProgressReporter = NULL_REPORTER,
     is_cancelled: CancellableToken | None = None,
 ) -> SyncReport:
-    """Execute a sync plan. The only function in this module that writes files.
+    """Execute a sync plan. The only function in this module that writes photos.
 
-    Safety ordering per file: temp copy → fsync → re-hash against source digest →
-    atomic rename. The destination's index is updated as files land so a post-sync
-    verify does not re-hash everything. Quarantine moves (mirror mode) go through the
-    managed trash as one ``sync-quarantine`` operation — nothing is hard-deleted, and the
-    run is undoable like any other destructive operation.
+    Per file: temp copy → fsync → re-hash from disk → atomic rename. Old versions of
+    overwritten files and quarantined files go to the managed trash as one
+    ``sync-overwrite`` and one ``sync-quarantine`` operation, so nothing is hard-deleted and the
+    run is undoable. Copies come first and removals last, so an interrupted run has only added.
+    The destination's index is updated as files land so a post-sync verify does not re-hash
+    everything.
 
-    Free space is checked against the plan before any file is touched
-    (:class:`InsufficientSpaceError`). Cancellation between (or during) files leaves
-    both libraries valid: completed files are complete, and the in-flight temp file
-    is removed. Per-file errors (disk full mid-run, unreadable source, names invalid
-    on the destination filesystem) are recorded and the run continues; re-running
-    compare + plan + execute finishes the remainder.
+    Raises :class:`RiskyPlanError` if the plan has :attr:`~SyncPlan.risks` and ``accept_risks``
+    is not set, and :class:`~photorganizer.core.fileops.InsufficientSpaceError` if the plan
+    doesn't fit — both before any file is touched. Cancellation between (or during) files leaves
+    both libraries valid: completed files are complete, and the in-flight temp file is removed.
+    Per-file errors (disk full mid-run, unreadable source, a destination that changed since the
+    compare, names invalid on the destination filesystem) are recorded and the run continues;
+    re-running compare + plan + execute finishes the remainder.
     """
     token = is_cancelled if is_cancelled is not None else index._null_token
     report = SyncReport()
     start = time.time()
+
+    _check_roots(sync_plan.root_a, sync_plan.root_b)
+    if sync_plan.risks and not accept_risks:
+        raise RiskyPlanError(sync_plan.risks)
 
     for root in (sync_plan.root_a, sync_plan.root_b):
         removed = _cleanup_stale_tmp(root)
@@ -653,11 +1036,13 @@ def execute(
                 f"Removed {removed} leftover temp file(s) from an interrupted sync in {root}",
             )
 
-    _check_free_space(sync_plan)
+    for root in (sync_plan.root_a, sync_plan.root_b):
+        check_free_space(root, sync_plan.bytes_into(root))
 
     for item in sync_plan.items:
         if item.action == "skip":
             report.skipped += 1
+            report.unreadable += item.reason == "unreadable"
         elif item.action == "needs_decision":
             report.needs_decision += 1
     if report.needs_decision:
@@ -668,100 +1053,35 @@ def execute(
             f"{report.needs_decision} file(s) need a decision (mismatch/corruption) and "
             f"were not touched — re-plan with per-file resolutions",
         )
+    if report.unreadable:
+        log_and_report(
+            logger,
+            progress,
+            logging.WARNING,
+            f"{report.unreadable} file(s) could not be read on one of the drives and were "
+            f"not synced",
+        )
 
-    actionable = [i for i in sync_plan.items if i.action in ("copy", "overwrite", "quarantine")]
+    order = ("copy", "overwrite", "move", "quarantine")
+    actionable = sorted(
+        (i for i in sync_plan.items if i.action in order), key=lambda i: order.index(i.action)
+    )
     progress.on_start(len(actionable), sync_plan.total_copy_bytes)
+    if sync_plan.mode == "mirror":
+        library.record_mirror(sync_plan.root_a, sync_plan.root_b)
 
     with contextlib.ExitStack() as stack:
-        dbs: dict[Path, IndexDB] = {}
-
-        def db_for(root: Path) -> IndexDB:
-            if root not in dbs:
-                index._ensure_index_dir(root)
-                dbs[root] = stack.enter_context(IndexDB(root))
-            return dbs[root]
-
-        # Quarantine is trashed as one batch operation up front (rather than per-item
-        # inside the loop below) so a mirror run produces a single undoable trash
-        # operation instead of one per file.
-        quarantine_items = [i for i in sync_plan.items if i.action == "quarantine"]
-        quarantined_ok: set[Path] = set()
-        quarantine_op_dir: Path | None = None
-        if quarantine_items and not token.is_cancelled():
-            source_root = quarantine_items[0].source_root
-            assert source_root is not None
-            source_db = db_for(source_root)
-            digest_by_rel = {e.relative_path: e.digest.hex() for e in source_db.get_all_entries()}
-
-            def _known_digest(path: Path, root: Path = source_root) -> str | None:
-                return digest_by_rel.get(path.relative_to(root).as_posix())
-
-            manifest = trash.trash(
-                source_root,
-                "sync-quarantine",
-                [source_root / i.relative_path for i in quarantine_items],
-                index_lookup=_known_digest,
-                reporter=progress,
-            )
-            for tf in manifest.files:
-                if tf.status != "trashed":
-                    continue
-                quarantined_ok.add(tf.original_path)
-                source_db.remove(tf.original_path.relative_to(source_root).as_posix())
-            source_db.commit()
-            if quarantined_ok:
-                quarantine_op_dir = manifest.operation_dir
-
+        executor = _Executor(report, progress, token, stack)
         for item in actionable:
             if token.is_cancelled():
                 report.cancelled = True
                 break
-
             try:
-                if item.action == "quarantine":
-                    assert item.source_root is not None
-                    victim = item.source_root / item.relative_path
-                    if victim in quarantined_ok:
-                        report.quarantined += 1
-                        report.quarantine_dir = quarantine_op_dir
-                    else:
-                        report.failed += 1
-                        report.failed_files.append(
-                            FailedSync(relative_path=item.relative_path, error="failed to trash")
-                        )
-                else:
-                    assert item.source_root is not None and item.dest_root is not None
-                    assert item.expected_digest is not None
-                    source = item.source_root / item.relative_path
-                    dest = item.dest_root / item.relative_path
-                    _copy_verified(source, dest, item.expected_digest, token)
-
-                    dest_stat = dest.stat()
-                    now = datetime.now(UTC)
-                    db = db_for(item.dest_root)
-                    db.upsert(
-                        IndexEntry(
-                            relative_path=item.relative_path,
-                            size=dest_stat.st_size,
-                            mtime_ns=dest_stat.st_mtime_ns,
-                            hash_algo=index._HASH_ALGORITHM,
-                            digest=item.expected_digest,
-                            hashed_at=now,
-                            verified_at=now,
-                        )
-                    )
-                    db.commit()
-
-                    if item.action == "copy":
-                        report.copied += 1
-                    else:
-                        report.overwritten += 1
-                    report.total_bytes += item.size
-                    progress.on_file(dest, item.size)
+                executor.run(item)
             except index._Cancelled:
                 report.cancelled = True
                 break
-            except (OSError, _VerifyFailed) as exc:
+            except (OSError, VerifyFailedError, _ChangedSinceCompareError) as exc:
                 report.failed += 1
                 report.failed_files.append(
                     FailedSync(relative_path=item.relative_path, error=str(exc))
@@ -783,7 +1103,7 @@ def execute(
         )
     progress.on_done(
         OperationResult(
-            processed=report.copied + report.overwritten + report.quarantined,
+            processed=report.copied + report.overwritten + report.moved + report.quarantined,
             skipped=report.skipped + report.needs_decision,
             failed=report.failed,
             total_bytes=report.total_bytes,
@@ -817,19 +1137,25 @@ def verify_identical(
     )
 
     report = VerifyIdenticalReport(complete=diff.complete, case_conflicts=diff.case_conflicts)
+    report.unreadable = [f"{d}/" for d in diff.unreadable_dirs_a + diff.unreadable_dirs_b]
+    buckets: dict[DiffStatus, list[str]] = {
+        "missing_in_a": report.missing_in_a,
+        "missing_in_b": report.missing_in_b,
+        "mismatch": report.mismatched,
+        "corrupt_a": report.corrupt_a,
+        "corrupt_b": report.corrupt_b,
+        "unreadable": report.unreadable,
+        "deleted_in_a": report.deleted_in_a,
+        "deleted_in_b": report.deleted_in_b,
+    }
     for entry in diff.entries:
         if entry.status == "identical":
             report.identical += 1
-        elif entry.status == "missing_in_a":
-            report.missing_in_a.append(entry.relative_path)
-        elif entry.status == "missing_in_b":
-            report.missing_in_b.append(entry.relative_path)
-        elif entry.status == "mismatch":
-            report.mismatched.append(entry.relative_path)
-        elif entry.status == "corrupt_a":
-            report.corrupt_a.append(entry.relative_path)
+        elif entry.status == "moved":
+            assert entry.path_in_b is not None
+            report.moved.append((entry.relative_path, entry.path_in_b))
         else:
-            report.corrupt_b.append(entry.relative_path)
+            buckets[entry.status].append(entry.relative_path)
     report.duration_seconds = time.time() - start
 
     if report.is_identical:
@@ -839,21 +1165,25 @@ def verify_identical(
             logging.INFO,
             f"Libraries are identical: {report.identical} file(s) match by content",
         )
+    elif not report.complete:
+        log_and_report(logger, progress, logging.WARNING, "Verify cancelled — no conclusion")
     else:
-        differences = (
-            len(report.missing_in_a)
-            + len(report.missing_in_b)
-            + len(report.mismatched)
-            + len(report.corrupt_a)
-            + len(report.corrupt_b)
-        )
+        parts = [
+            (len(report.missing_in_a), "missing in A"),
+            (len(report.missing_in_b), "missing in B"),
+            (len(report.mismatched), "mismatched"),
+            (len(report.corrupt_a) + len(report.corrupt_b), "corrupt"),
+            (len(report.unreadable), "unreadable"),
+            (len(report.moved), "in a different folder"),
+            (len(report.deleted_in_a), "deleted from A"),
+            (len(report.deleted_in_b), "deleted from B"),
+            (len(report.case_conflicts), "case conflicts"),
+        ]
+        detail = ", ".join(f"{count} {label}" for count, label in parts if count)
         log_and_report(
             logger,
             progress,
             logging.WARNING,
-            f"Libraries DIFFER: {differences} difference(s) "
-            f"({len(report.missing_in_a)} missing in A, {len(report.missing_in_b)} missing "
-            f"in B, {len(report.mismatched)} mismatched, "
-            f"{len(report.corrupt_a) + len(report.corrupt_b)} corrupt)",
+            f"Libraries DIFFER: {report.difference_count} difference(s) ({detail})",
         )
     return report

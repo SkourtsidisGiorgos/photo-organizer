@@ -78,8 +78,7 @@ def test_low_confidence_row_flagged_and_filterable(qtbot, tmp_path: Path) -> Non
     assert view.table.rowCount() == 2
     date_source_col = _column_index(view, "Date source")
     texts = {
-        view.table.item(r, 0).text(): view.table.item(r, date_source_col).text()
-        for r in range(2)
+        view.table.item(r, 0).text(): view.table.item(r, date_source_col).text() for r in range(2)
     }
     assert "low confidence" in texts["no_exif.jpg"]
     assert "low confidence" not in texts["dated.jpg"]
@@ -110,8 +109,7 @@ def test_companion_group_shows_count_in_preview(qtbot, tmp_path: Path) -> None:
 
     companions_col = _column_index(view, "Companions")
     values = {
-        view.table.item(r, 0).text(): view.table.item(r, companions_col).text()
-        for r in range(2)
+        view.table.item(r, 0).text(): view.table.item(r, companions_col).text() for r in range(2)
     }
     assert values["IMG_1.dng"] == "+ 1 companion(s)"
     assert values["IMG_1.jpg"] == ""

@@ -20,7 +20,6 @@ calls one of those two functions.
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -30,9 +29,9 @@ from photorganizer.core import index as index_module
 from photorganizer.core import trash
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.index import CancellableToken, IndexDB, IndexEntry
-from photorganizer.core.scan import scan_to_list
+from photorganizer.core.scan import find_unsupported, scan_to_list
 from photorganizer.events import NULL_REPORTER, ProgressReporter
-from photorganizer.models import SUPPORTED, DateSource, MediaKind, OperationResult
+from photorganizer.models import DateSource, MediaKind, OperationResult
 
 logger = logging.getLogger(__name__)
 
@@ -231,7 +230,7 @@ def _dated_from_index(entries: list[IndexEntry]) -> tuple[list[_Entry], int]:
     for e in entries:
         kind = MediaKind.from_suffix(PurePosixPath(e.relative_path).suffix)
         if kind is None:
-            continue  # the index only ever stores SUPPORTED suffixes; defensive only.
+            continue
         if e.taken_at is None or e.date_source is None:
             unresolved += 1
             out.append(_Entry(e.relative_path, e.size, kind, None, None))
@@ -278,28 +277,21 @@ def _dated_from_scan(
 
 
 def _scan_foreign_files(root: Path, example_limit: int) -> tuple[int, int, list[str]]:
-    """Count/size files under ``root`` (outside ``.photorganizer/``) with an unsupported suffix."""
+    """Count/size files under ``root`` that aren't media (OS litter and app state excluded)."""
     count = 0
     total_bytes = 0
     examples: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirpath_p = Path(dirpath)
-        if dirpath_p == root:
-            dirnames[:] = [d for d in dirnames if d != ".photorganizer"]
-        for name in filenames:
-            path = dirpath_p / name
-            if path.is_symlink() or path.suffix.lower() in SUPPORTED:
+    for path in find_unsupported(root):
+        try:
+            if path.is_symlink() or not path.is_file():
                 continue
-            try:
-                if not path.is_file():
-                    continue
-                size = path.stat().st_size
-            except OSError as exc:
-                logger.debug("Skipping unreadable %s: %s", path, exc)
-                continue
-            count += 1
-            total_bytes += size
-            examples.append(path.relative_to(root).as_posix())
+            size = path.stat().st_size
+        except OSError as exc:
+            logger.debug("Skipping unreadable %s: %s", path, exc)
+            continue
+        count += 1
+        total_bytes += size
+        examples.append(path.relative_to(root).as_posix())
     examples.sort()
     return count, total_bytes, examples[:example_limit]
 
@@ -490,7 +482,12 @@ def generate_report(
     if has_index:
         source: ReportSource = "index"
         with IndexDB(root) as db:
-            entries = db.get_all_entries()
+            # The index covers every file so that sync can; this report is about photos.
+            entries = [
+                e
+                for e in db.get_all_entries()
+                if MediaKind.from_suffix(PurePosixPath(e.relative_path).suffix) is not None
+            ]
         dated, unresolved = _dated_from_index(entries)
         progress.on_start(len(dated), sum(e.size for e in dated))
         for e in dated:

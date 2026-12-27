@@ -10,11 +10,15 @@ recognized and skipped. Follows the project's plan/execute split:
   each via :func:`~photorganizer.core.organizer.resolve_destination`. It never touches
   the library.
 * :func:`execute_import` is the only function that writes files. **Copy only, never
-  move** — the source is left bit-identical so the owner can safely wipe the card
-  after reviewing the result. Each copy lands via a temp file that is re-hashed against
-  the source digest before an atomic rename, retried once on verification failure (a
-  flaky card reader), then recorded as failed. The library's content index is updated
-  as files land so a following import or sync does not re-hash them.
+  move** — the source is left bit-identical. Each copy lands via a temp file that is
+  re-hashed against the source digest before an atomic rename, retried once on verification
+  failure (a flaky card reader), then recorded as failed. The library's content index is
+  updated as files land so a following import or sync does not re-hash them.
+
+People wipe the card afterwards, so what was *not* copied matters as much as what was:
+:attr:`ImportPlan.left_behind` lists every file that is unreadable or of a type the app doesn't
+handle, and :func:`is_source_fully_imported` is the only basis for telling anyone that
+formatting the source is safe.
 """
 
 from __future__ import annotations
@@ -26,15 +30,22 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
-from photorganizer.core import index
+from photorganizer.core import index, templates
 from photorganizer.core.dates import resolve_taken_date
+from photorganizer.core.fileops import (
+    DestinationExistsError,
+    VerifyFailedError,
+    check_free_space,
+    copy_verified,
+)
 from photorganizer.core.index import CancellableToken
-from photorganizer.core.organizer import resolve_destination
-from photorganizer.core.scan import scan_to_list
+from photorganizer.core.organizer import FolderNames, find_sidecars, resolve_destination
+from photorganizer.core.scan import describe_types, find_unsupported, scan_to_list
+from photorganizer.core.trash import TrashSession
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
-from photorganizer.models import DateSource, DuplicatePolicy, OperationResult
+from photorganizer.models import DateSource, DuplicatePolicy, MediaKind, OperationResult
 
 logger = logging.getLogger(__name__)
 
@@ -52,10 +63,6 @@ ImportClassification = Literal["new", "already_imported", "duplicate_in_source"]
 
 class ImportOverlapError(ValueError):
     """Raised when the source and library paths are the same or nested."""
-
-
-class _VerifyFailed(Exception):
-    """Copied bytes did not hash to the expected source digest."""
 
 
 # --- Plan models -----------------------------------------------------------------------
@@ -88,8 +95,19 @@ class ImportPlan:
     source: Path
     library: Path
     items: list[ImportPlanItem] = field(default_factory=list)
+    #: Files and folders on the source that could not be read.
     scan_failures: list[Path] = field(default_factory=list)
+    #: Files on the source that are not photos, videos, or a photo's sidecar.
+    unsupported: list[Path] = field(default_factory=list)
+    duplicate_policy: DuplicatePolicy = DuplicatePolicy.RENAME
+    #: ``False`` in fast mode, where "already imported" is only a guess.
+    exact: bool = True
     complete: bool = True
+
+    @property
+    def left_behind(self) -> list[Path]:
+        """Everything on the source that this import will not copy and is not in the library."""
+        return [*self.scan_failures, *self.unsupported]
 
     @property
     def counts(self) -> dict[ImportClassification, int]:
@@ -132,12 +150,26 @@ class ImportResult:
     cancelled: bool = False
     duration_seconds: float = 0.0
     failed_files: list[FailedImport] = field(default_factory=list)
+    #: Trash operation holding files replaced under :attr:`DuplicatePolicy.REPLACE`.
+    operation_id: str | None = None
 
     @property
     def average_speed_bps(self) -> float:
         if self.duration_seconds <= 0:
             return 0.0
         return self.total_bytes / self.duration_seconds
+
+
+def is_source_fully_imported(plan: ImportPlan, result: ImportResult) -> bool:
+    """Whether everything on the source is verifiably in the library, so it may be wiped."""
+    return (
+        plan.exact
+        and plan.complete
+        and not plan.left_behind
+        and not result.cancelled
+        and result.failed == 0
+        and result.imported == len(plan.new_items)
+    )
 
 
 # --- Planning ----------------------------------------------------------------------------
@@ -159,10 +191,15 @@ def plan_import(
     *,
     duplicate_policy: DuplicatePolicy = DuplicatePolicy.RENAME,
     exact: bool = True,
+    template: str = templates.DEFAULT_TEMPLATE,
     progress: ProgressReporter = NULL_REPORTER,
     is_cancelled: CancellableToken | None = None,
 ) -> ImportPlan:
     """Classify every supported file on ``source`` against the ``library`` index.
+
+    New files go into the folder ``template`` gives them (see :mod:`photorganizer.core.templates`;
+    invalid ones raise ``TemplateError``). ``.xmp``/``.aae`` sidecars follow the photo they
+    belong to.
 
     ``exact`` (the default) hashes every source file — the only way to guarantee that
     re-importing the same card, or a phone folder that still holds last year's photos,
@@ -176,21 +213,22 @@ def plan_import(
     up-to-date-index precondition :func:`~photorganizer.core.sync.compare` uses).
     """
     _check_no_overlap(source, library)
+    templates.validate_template(template)
     token = is_cancelled if is_cancelled is not None else index._null_token
 
     log_and_report(logger, progress, logging.INFO, f"Refreshing library index: {library}")
-    index.update(library, progress=progress, is_cancelled=token)
+    result = ImportPlan(
+        source=source, library=library, duplicate_policy=duplicate_policy, exact=exact
+    )
+    known = _KnownContent.load(library, exact=exact, progress=progress, token=token)
 
-    with index.IndexDB(library) as db:
-        entries = db.get_all_entries()
-    digests_in_library = {e.digest for e in entries}
-    keys_in_library = {(e.size, Path(e.relative_path).name.lower()) for e in entries}
+    def on_scan_error(exc: OSError) -> None:
+        result.scan_failures.append(Path(exc.filename) if exc.filename else source)
+        log_and_report(logger, progress, logging.WARNING, f"Could not read {exc.filename}: {exc}")
 
-    media_files = scan_to_list(source)
-    result = ImportPlan(source=source, library=library)
-    reserved: dict[Path, set[str]] = {}
-    seen_digests: set[bytes] = set()
-    seen_keys: set[tuple[int, str]] = set()
+    media_files = scan_to_list(source, on_error=on_scan_error)
+    folders: dict[Path, FolderNames] = {}
+    sidecars_done: set[Path] = set()
 
     total_bytes = sum(m.size for m in media_files)
     log_and_report(
@@ -206,50 +244,34 @@ def plan_import(
         if token.is_cancelled():
             result.complete = False
             break
-
-        classification: ImportClassification
-        digest: bytes | None = None
-
-        if exact:
-            try:
-                digest = index._hash_file(media.path, token)
-            except index._Cancelled:
-                result.complete = False
-                break
-            except OSError as exc:
-                result.scan_failures.append(media.path)
-                log_and_report(
-                    logger, progress, logging.WARNING, f"Could not read {media.path}: {exc}"
-                )
-                continue
-
-            if digest in digests_in_library:
-                classification = "already_imported"
-            elif digest in seen_digests:
-                classification = "duplicate_in_source"
-            else:
-                classification = "new"
-                seen_digests.add(digest)
-            progress.on_file(media.path, media.size)
-        else:
-            key = (media.size, media.path.name.lower())
-            if key in keys_in_library:
-                classification = "already_imported"
-            elif key in seen_keys:
-                classification = "duplicate_in_source"
-            else:
-                classification = "new"
-                seen_keys.add(key)
-            progress.on_file(media.path, 0)
+        try:
+            digest = index._hash_file(media.path, token) if exact else None
+        except index._Cancelled:
+            result.complete = False
+            break
+        except OSError as exc:
+            result.scan_failures.append(media.path)
+            log_and_report(logger, progress, logging.WARNING, f"Could not read {media.path}: {exc}")
+            continue
+        progress.on_file(media.path, media.size if exact else 0)
 
         date_result = resolve_taken_date(media.path)
-        target_dir = library / str(date_result.taken.year) / f"{date_result.taken.month:02d}"
-        claimed = reserved.setdefault(target_dir, set())
+        target_dir = library / templates.render_template(template, date_result.taken, media.kind)
+        if target_dir not in folders:
+            folders[target_dir] = FolderNames(target_dir)
+
+        key = _content_key(media.path, media.size, digest)
+        classification = known.classify(key)
+        # Not SKIP: its same-name shortcut would call a file "new" yet give it no new place.
+        policy = (
+            DuplicatePolicy.RENAME if duplicate_policy is DuplicatePolicy.SKIP else duplicate_policy
+        )
         dest, _action = resolve_destination(
-            media.path, target_dir, claimed, duplicate_policy, "copy"
+            media.path, target_dir, folders[target_dir], policy, "copy"
         )
         if classification == "new":
-            claimed.add(dest.name)
+            folders[target_dir].reserve(dest.name)
+            known.add(key, dest)
 
         result.items.append(
             ImportPlanItem(
@@ -262,6 +284,25 @@ def plan_import(
                 digest=digest,
             )
         )
+        for sidecar in find_sidecars(media.path):
+            if sidecar in sidecars_done:  # e.g. one .xmp for both the RAW and the JPG
+                continue
+            sidecars_done.add(sidecar)
+            item = _plan_sidecar(sidecar, known.location(key), result.items[-1], folders)
+            if item is None:
+                result.scan_failures.append(sidecar)
+            else:
+                result.items.append(item)
+
+    result.unsupported = [p for p in find_unsupported(source) if p not in sidecars_done]
+    if result.unsupported:
+        log_and_report(
+            logger,
+            progress,
+            logging.WARNING,
+            f"{len(result.unsupported)} file(s) on the source are not photos or videos and "
+            f"will NOT be imported: {describe_types(result.unsupported)}",
+        )
 
     counts = result.counts
     log_and_report(
@@ -273,6 +314,98 @@ def plan_import(
     )
     progress.on_done(OperationResult(processed=len(result.items)))
     return result
+
+
+#: What identifies a file's content: its digest, or ``(size, name)`` in fast mode.
+_ContentKey: TypeAlias = bytes | tuple[int, str]
+
+
+def _content_key(path: Path, size: int, digest: bytes | None) -> _ContentKey:
+    return digest if digest is not None else (size, path.name.lower())
+
+
+@dataclass(slots=True)
+class _KnownContent:
+    """Where each piece of content lives in the library, or will after this import."""
+
+    in_library: dict[_ContentKey, Path]
+    planned: dict[_ContentKey, Path] = field(default_factory=dict)
+
+    @staticmethod
+    def load(
+        library: Path, *, exact: bool, progress: ProgressReporter, token: CancellableToken
+    ) -> _KnownContent:
+        """Refresh the library's index and read it.
+
+        A library file that can't be read right now doesn't count as "already imported": the
+        copy on the source may be the only good one left.
+        """
+        report = index.update(library, progress=progress, is_cancelled=token)
+        lost = tuple(f"{folder}/" for folder in report.unreadable_dirs)
+        with index.IndexDB(library) as db:
+            entries = [
+                e
+                for e in db.get_all_entries()
+                if e.relative_path not in report.failed_files
+                and not e.relative_path.startswith(lost)
+            ]
+        found: dict[_ContentKey, Path] = {}
+        for e in entries:
+            path = library / e.relative_path
+            found.setdefault(_content_key(path, e.size, e.digest if exact else None), path)
+        return _KnownContent(found)
+
+    def classify(self, key: _ContentKey) -> ImportClassification:
+        if key in self.in_library:
+            return "already_imported"
+        return "duplicate_in_source" if key in self.planned else "new"
+
+    def add(self, key: _ContentKey, dest: Path) -> None:
+        self.planned[key] = dest
+
+    def location(self, key: _ContentKey) -> Path:
+        return self.in_library.get(key) or self.planned[key]
+
+
+def _plan_sidecar(
+    sidecar: Path, owner_dest: Path, owner: ImportPlanItem, folders: dict[Path, FolderNames]
+) -> ImportPlanItem | None:
+    """Place a sidecar next to its photo's copy in the library; ``None`` if it can't be read.
+
+    Sidecars are matched by location, not by content alone: phones write byte-identical
+    ``.aae`` files for many photos, and each photo needs its own.
+    """
+    try:
+        size = sidecar.stat().st_size
+        digest = index._hash_file(sidecar)
+        target_dir = owner_dest.parent
+        if target_dir not in folders:
+            folders[target_dir] = FolderNames(target_dir)
+        names = folders[target_dir]
+
+        dest = owner_dest.with_suffix(sidecar.suffix)
+        counter = 0
+        classification: ImportClassification = "new"
+        while names.is_taken(dest.name):
+            if dest.is_file() and index._hash_file(dest) == digest:
+                classification = "already_imported"
+                break
+            counter += 1
+            dest = owner_dest.with_name(f"{owner_dest.stem}_{counter}{sidecar.suffix}")
+    except OSError as exc:
+        logger.warning("Could not read %s: %s", sidecar, exc)
+        return None
+    if classification == "new":
+        names.reserve(dest.name)
+    return ImportPlanItem(
+        source=sidecar,
+        dest=dest,
+        taken=owner.taken,
+        date_source=owner.date_source,
+        classification=classification,
+        size=size,
+        digest=digest,
+    )
 
 
 # --- Execution ---------------------------------------------------------------------------
@@ -290,80 +423,35 @@ def _cleanup_stale_tmp(library: Path) -> int:
     return removed
 
 
-def _fsync_dir(path: Path) -> None:
-    with contextlib.suppress(OSError):
-        fd = os.open(path, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
-def _copy_verified_once(
-    source: Path, dest: Path, expected_digest: bytes | None, token: CancellableToken
-) -> bytes:
-    """One copy attempt: temp file -> fsync -> re-hash -> verify -> atomic rename.
-
-    Returns the verified digest. On any failure the temp file is removed and an
-    existing destination is left untouched.
-    """
-    tmp = dest.with_name(dest.name + _TMP_SUFFIX)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        digest_expected = (
-            expected_digest if expected_digest is not None else index._hash_file(source, token)
-        )
-        src_stat = source.stat()
-        with source.open("rb") as fsrc, tmp.open("wb") as fdst:
-            while True:
-                if token.is_cancelled():
-                    raise index._Cancelled()
-                chunk = fsrc.read(index._CHUNK_SIZE)
-                if not chunk:
-                    break
-                fdst.write(chunk)
-            fdst.flush()
-            os.fsync(fdst.fileno())
-
-        actual = index._hash_file(tmp, token)
-        if actual != digest_expected:
-            raise _VerifyFailed(
-                f"Verification failed for {source.name}: copied bytes do not match the "
-                f"source checksum (flaky reader or the card changed mid-copy)."
-            )
-
-        # Preserve the source timestamp; best effort (FAT/exFAT truncates precision).
-        with contextlib.suppress(OSError):
-            os.utime(tmp, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
-
-        tmp.replace(dest)
-        _fsync_dir(dest.parent)
-        return actual
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
-def _copy_verified(
-    source: Path, dest: Path, expected_digest: bytes | None, token: CancellableToken
+def _copy_with_retry(
+    item: ImportPlanItem, *, replaced: TrashSession, replace: bool, token: CancellableToken
 ) -> bytes:
     """Copy with one retry on failure — the flaky-card-reader case from the spec."""
-    last_exc: Exception | None = None
-    for attempt in range(1, _MAX_ATTEMPTS + 1):
+    attempt = 1
+    while True:
         try:
-            return _copy_verified_once(source, dest, expected_digest, token)
-        except (OSError, _VerifyFailed) as exc:
-            last_exc = exc
-            if attempt < _MAX_ATTEMPTS:
-                logger.warning(
-                    "Retrying %s after copy/verify failure (attempt %d/%d): %s",
-                    source.name,
-                    attempt + 1,
-                    _MAX_ATTEMPTS,
-                    exc,
-                )
-    assert last_exc is not None
-    raise last_exc
+            return copy_verified(
+                item.source,
+                item.dest,
+                tmp_suffix=_TMP_SUFFIX,
+                expected_digest=item.digest,
+                token=token,
+                replace=replace,
+                before_replace=replaced.send,
+            )
+        except DestinationExistsError:
+            raise
+        except (OSError, VerifyFailedError) as exc:
+            if attempt >= _MAX_ATTEMPTS:
+                raise
+            attempt += 1
+            logger.warning(
+                "Retrying %s after copy/verify failure (attempt %d/%d): %s",
+                item.source.name,
+                attempt,
+                _MAX_ATTEMPTS,
+                exc,
+            )
 
 
 def execute_import(
@@ -377,7 +465,10 @@ def execute_import(
     The source is never modified: files are only ever read, never moved or deleted.
     Cancellation between (or during) files leaves both the source and the library
     valid — completed files are complete, the in-flight temp file is removed, and
-    re-running plan + execute finishes the remainder.
+    re-running plan + execute finishes the remainder. Files replaced under
+    :attr:`DuplicatePolicy.REPLACE` go to the library's trash. Raises
+    :class:`~photorganizer.core.fileops.InsufficientSpaceError` before copying anything if the
+    new files don't fit.
     """
     token = is_cancelled if is_cancelled is not None else index._null_token
     result = ImportResult()
@@ -392,6 +483,8 @@ def execute_import(
             f"Removed {removed} leftover temp file(s) from an interrupted import",
         )
 
+    check_free_space(import_plan.library, import_plan.new_bytes)
+
     for item in import_plan.items:
         if item.classification == "already_imported":
             result.skipped_already_present += 1
@@ -402,16 +495,21 @@ def execute_import(
     progress.on_start(total_files=len(new_items), total_bytes=import_plan.new_bytes)
 
     index._ensure_index_dir(import_plan.library)
-    with index.IndexDB(import_plan.library) as db:
+    replace = import_plan.duplicate_policy is DuplicatePolicy.REPLACE
+    with (
+        index.IndexDB(import_plan.library) as db,
+        TrashSession(import_plan.library, "import-replace") as replaced,
+    ):
         batch = 0
         for item in new_items:
             if token.is_cancelled():
                 result.cancelled = True
                 break
             try:
-                digest = _copy_verified(item.source, item.dest, item.digest, token)
+                digest = _copy_with_retry(item, replaced=replaced, replace=replace, token=token)
                 dest_stat = item.dest.stat()
                 now = datetime.now(UTC)
+                is_media = MediaKind.from_suffix(item.dest.suffix) is not None
                 db.upsert(
                     index.IndexEntry(
                         relative_path=item.dest.relative_to(import_plan.library).as_posix(),
@@ -421,6 +519,8 @@ def execute_import(
                         digest=digest,
                         hashed_at=now,
                         verified_at=now,
+                        taken_at=item.taken if is_media else None,
+                        date_source=item.date_source if is_media else None,
                     )
                 )
                 result.imported += 1
@@ -433,7 +533,7 @@ def execute_import(
             except index._Cancelled:
                 result.cancelled = True
                 break
-            except (OSError, _VerifyFailed) as exc:
+            except (OSError, VerifyFailedError) as exc:
                 result.failed += 1
                 result.failed_files.append(FailedImport(source=item.source, error=str(exc)))
                 log_and_report(
@@ -443,6 +543,7 @@ def execute_import(
                     f"Import failed for {item.source.name}: {exc}",
                 )
         db.commit()
+        result.operation_id = replaced.operation_id
 
     result.duration_seconds = time.time() - start
     if result.cancelled:
@@ -468,6 +569,8 @@ def execute_import(
             total_bytes=result.total_bytes,
             duration_seconds=result.duration_seconds,
             failed_files=[f.source for f in result.failed_files],
+            operation_id=result.operation_id,
+            cancelled=result.cancelled,
         )
     )
     return result

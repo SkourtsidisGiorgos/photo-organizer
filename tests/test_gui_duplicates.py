@@ -143,9 +143,7 @@ def test_scan_does_not_delete_anything(qtbot, tmp_path: Path) -> None:
 # --- Overriding the keeper -------------------------------------------------------------
 
 
-def test_clicking_a_row_repicks_the_keeper_and_changes_the_plan(
-    qtbot, tmp_path: Path
-) -> None:
+def test_clicking_a_row_repicks_the_keeper_and_changes_the_plan(qtbot, tmp_path: Path) -> None:
     src = tmp_path / "photos"
     _dup_pair(src, "first.jpg", "copy.jpg")
     section = _make_section(qtbot, tmp_path)
@@ -272,9 +270,7 @@ def test_space_key_picks_focused_row_as_keeper(qtbot, tmp_path: Path) -> None:
 # --- Delete through trash + undo ---------------------------------------------------------
 
 
-def test_delete_trashes_exactly_the_non_keepers_and_undo_restores(
-    qtbot, tmp_path: Path
-) -> None:
+def test_delete_trashes_exactly_the_non_keepers_and_undo_restores(qtbot, tmp_path: Path) -> None:
     src = tmp_path / "photos"
     a, b = _dup_pair(src, "first.jpg", "copy.jpg")
     section = _make_section(qtbot, tmp_path)

@@ -157,9 +157,7 @@ def _build_placeholder_icon() -> QIcon:
     pixmap = QPixmap(_MAX_THUMB_SIZE, _MAX_THUMB_SIZE)
     pixmap.fill(QColor(120, 122, 128))
     painter = QPainter(pixmap)
-    painter.fillRect(
-        pixmap.rect().adjusted(4, 4, -4, -4), QColor(140, 142, 148)
-    )
+    painter.fillRect(pixmap.rect().adjusted(4, 4, -4, -4), QColor(140, 142, 148))
     painter.end()
     return QIcon(pixmap)
 
@@ -278,21 +276,6 @@ def _build_preview_widget_class() -> type:
 
 #: Qt "node kind" -> UserRole payload stored on each tree item.
 _TREE_NODE_ROLE = int(Qt.ItemDataRole.UserRole) + 1
-
-
-def _reap(worker: Worker) -> None:
-    """Block briefly until ``worker``'s underlying thread has actually stopped.
-
-    Called from the ``finished``/``failed`` slot itself (already running on the main thread,
-    right after the worker thread emitted its terminal signal and is about to return from
-    ``run()``), so this returns almost instantly in practice. Without it, dropping the last
-    Python reference to a ``Worker`` can destroy the underlying ``QThread`` object a moment
-    before the OS thread has fully wound down — a real race (Qt logs "QThread: Destroyed
-    while thread is still running" and can abort the process) that gets exercised hard by the
-    gallery's rapid month-switching / lazy thumbnail decode, more than any single-shot Worker
-    use elsewhere in the GUI.
-    """
-    worker.wait(2000)
 
 
 class _GallerySignals(QObject):
@@ -518,7 +501,6 @@ class GalleryView:
             return OperationResult(processed=1)
 
         def on_done(_result: object) -> None:
-            _reap(worker)
             self._tree_worker = None
             if not captured:
                 return
@@ -528,7 +510,6 @@ class GalleryView:
             self.signals.tree_loaded.emit()
 
         def on_failed(message: str) -> None:
-            _reap(worker)
             self._tree_worker = None
             self._tree = None
             self.tree.clear()
@@ -542,10 +523,9 @@ class GalleryView:
                 logger.error("Gallery tree build failed: %s", message)
             self.signals.tree_loaded.emit()
 
-        worker = Worker(job, QtProgressReporter())
+        worker = Worker(job, QtProgressReporter(), background=True)
         self._tree_worker = worker
-        worker.finished.connect(on_done)
-        worker.failed.connect(on_failed)
+        worker.deliver_to(self.widget, on_done, on_failed)
         worker.start()
 
     def _populate_tree(self) -> None:
@@ -595,6 +575,8 @@ class GalleryView:
             return
         if self._entries_worker is not None:
             self._entries_worker.cancel()
+        for running in self._thumb_workers:
+            running.cancel()
         self._entries_generation += 1
         generation = self._entries_generation
         self._current_node = node
@@ -609,16 +591,16 @@ class GalleryView:
             return OperationResult(processed=len(found))
 
         def on_done(_result: object) -> None:
-            _reap(worker)
-            self._entries_worker = None
+            if self._entries_worker is worker:  # else a newer load is already running
+                self._entries_worker = None
             if generation != self._entries_generation or not captured:
                 return
             self._all_entries = [_GridEntry(e) for e in captured[0]]
             self._apply_filter_and_sort()
 
         def on_failed(message: str) -> None:
-            _reap(worker)
-            self._entries_worker = None
+            if self._entries_worker is worker:  # else a newer load is already running
+                self._entries_worker = None
             if generation != self._entries_generation:
                 return
             self._all_entries = []
@@ -631,10 +613,9 @@ class GalleryView:
                 self.status_label.setText(f"Could not load: {message}")
                 logger.error("Gallery entries build failed: %s", message)
 
-        worker = Worker(job, QtProgressReporter())
+        worker = Worker(job, QtProgressReporter(), background=True)
         self._entries_worker = worker
-        worker.finished.connect(on_done)
-        worker.failed.connect(on_failed)
+        worker.deliver_to(self.widget, on_done, on_failed)
         worker.start()
 
     # --- Filter / sort ------------------------------------------------------------------------
@@ -741,7 +722,6 @@ class GalleryView:
             return OperationResult(processed=len(captured))
 
         def on_done(_result: object) -> None:
-            _reap(worker)
             if worker in self._thumb_workers:
                 self._thumb_workers.remove(worker)
             for path in pending_paths:
@@ -757,7 +737,6 @@ class GalleryView:
             self.signals.thumbnails_loaded.emit()
 
         def on_failed(message: str) -> None:
-            _reap(worker)
             if worker in self._thumb_workers:
                 self._thumb_workers.remove(worker)
             for path in pending_paths:
@@ -765,10 +744,9 @@ class GalleryView:
             logger.warning("Thumbnail decode failed: %s", message)
             self.signals.thumbnails_loaded.emit()
 
-        worker = Worker(job, QtProgressReporter())
+        worker = Worker(job, QtProgressReporter(), background=True)
         self._thumb_workers.append(worker)
-        worker.finished.connect(on_done)
-        worker.failed.connect(on_failed)
+        worker.deliver_to(self.widget, on_done, on_failed)
         worker.start()
 
     # --- Grid interactions --------------------------------------------------------------------
@@ -861,7 +839,6 @@ class GalleryView:
             return OperationResult(processed=1)
 
         def on_done(_result: object) -> None:
-            _reap(worker)
             if worker in self._thumb_workers:
                 self._thumb_workers.remove(worker)
             if self._preview_row != row or not self._preview_open or not captured:
@@ -869,15 +846,13 @@ class GalleryView:
             self._set_preview_pixmap(captured[0].path)
 
         def on_failed(message: str) -> None:
-            _reap(worker)
             if worker in self._thumb_workers:
                 self._thumb_workers.remove(worker)
             logger.warning("Preview decode failed for %s: %s", entry.path, message)
 
-        worker = Worker(job, QtProgressReporter())
+        worker = Worker(job, QtProgressReporter(), background=True)
         self._thumb_workers.append(worker)
-        worker.finished.connect(on_done)
-        worker.failed.connect(on_failed)
+        worker.deliver_to(self.widget, on_done, on_failed)
         worker.start()
 
     def _set_preview_pixmap(self, path: Path) -> None:

@@ -11,6 +11,8 @@ Synthetic-media fixtures for hermetic, fast, deterministic testing:
 from __future__ import annotations
 
 import os
+import sys
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
@@ -320,3 +322,20 @@ def _no_exiftool(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
     from photorganizer.core import dates
 
     monkeypatch.setattr(dates, "_exiftool_is_available", lambda: False)
+
+
+@pytest.fixture(autouse=True)
+def _no_leftover_workers(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """End a GUI test's background jobs with it, so none runs into the next test.
+
+    A test that fails mid-job closes its window with the job running. Nobody is there to answer
+    "Stop it and close?", so answer yes instead of hanging the whole run.
+    """
+    if "photorganizer.gui.app" in sys.modules:
+        from photorganizer.gui.window import AppWindow
+
+        monkeypatch.setattr(AppWindow, "_confirm_close_dialog", lambda _self: True)
+    yield
+    workers = sys.modules.get("photorganizer.gui.workers")
+    if workers is not None:
+        workers.stop_all_workers()

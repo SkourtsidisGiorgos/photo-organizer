@@ -235,6 +235,7 @@ def sort_entries(entries: list[GalleryEntry], by: SortBy) -> list[GalleryEntry]:
     """Return ``entries`` sorted by taken date (default, undated last) or filename."""
     if by == "filename":
         return sorted(entries, key=lambda e: e.path.name.lower())
+
     # Undated entries sort after every dated one, regardless of how far in the future
     # datetime.max is — they simply have no meaningful position in a taken-date timeline.
     def sort_key(e: GalleryEntry) -> tuple[bool, datetime, str]:

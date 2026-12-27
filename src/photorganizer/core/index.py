@@ -4,24 +4,33 @@ Provides incremental indexing (hash only new/changed files), bitrot detection
 (re-hash and compare), and cheap status queries. Uses SQLite stored under
 ``<root>/.photorganizer/index.sqlite3`` with paths relative to the library root
 for portability across mount points and OSes.
+
+The index covers **every** file in the library, not only recognized photo formats: it is what
+sync compares, and "your two drives are identical" must not quietly mean "except for the files
+I don't know". Only OS litter and the app's own state are left out (see ``core/scan.py``).
+
+A file or folder that cannot be *read* is reported as such and never treated as deleted. The
+sync engine depends on that distinction: a failing disk must not look like a cleaned-up one.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
 import sqlite3
 import time
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Final, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, runtime_checkable
 
 from photorganizer.core.dates import resolve_taken_date
+from photorganizer.core.scan import STATE_DIR, walk_files
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
-from photorganizer.models import SUPPORTED, DateSource, OperationResult
+from photorganizer.models import DateSource, MediaKind, OperationResult
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +40,10 @@ logger = logging.getLogger(__name__)
 #: dates for free from the index instead of re-reading EXIF on every stats refresh. v1 ->
 #: v2 is a live migration (see :meth:`IndexDB._ensure_schema`): existing rows simply gain
 #: NULL date columns, backfilled lazily by :func:`update` the next time it runs.
-_INDEX_VERSION: Final = 2
+#:
+#: v3 has the same columns but clears the cached dates: v2 stored capture times shifted by the
+#: photo's UTC offset, so they are resolved again (no re-hashing).
+_INDEX_VERSION: Final = 3
 
 #: Current hash algorithm (stored per-entry so it can evolve).
 _HASH_ALGORITHM: Final = "blake2b"
@@ -46,7 +58,7 @@ _CHUNK_SIZE: Final = 64 * 1024
 _BATCH_SIZE: Final = 100
 
 #: State directory name, created at the library root.
-_PHOTORGANIZER_DIR: Final = ".photorganizer"
+_PHOTORGANIZER_DIR: Final = STATE_DIR
 
 #: Index filename, relative to the library root.
 _INDEX_FILENAME: Final = f"{_PHOTORGANIZER_DIR}/index.sqlite3"
@@ -108,7 +120,10 @@ class UpdateReport:
     updated: int = 0
     removed: int = 0
     failed: int = 0
+    #: Files that exist but could not be read. Whatever the index holds for them is stale.
     failed_files: list[str] = field(default_factory=list)
+    #: Folders that could not be listed; everything below them is unknown, not deleted.
+    unreadable_dirs: list[str] = field(default_factory=list)
     total_bytes: int = 0
     duration_seconds: float = 0.0
 
@@ -185,6 +200,9 @@ class IndexDB:
             conn.execute("INSERT INTO schema_version (version) VALUES (?)", (_INDEX_VERSION,))
         elif row[0] == 1:
             self._migrate_v1_to_v2(conn)
+            self._migrate_v2_to_v3(conn)
+        elif row[0] == 2:
+            self._migrate_v2_to_v3(conn)
         elif row[0] != _INDEX_VERSION:
             raise ValueError(
                 f"Index version mismatch: expected {_INDEX_VERSION}, got {row[0]}. "
@@ -219,9 +237,17 @@ class IndexDB:
             conn.execute("ALTER TABLE files ADD COLUMN taken_at TEXT")
         if "date_source" not in existing:
             conn.execute("ALTER TABLE files ADD COLUMN date_source TEXT")
-        conn.execute("UPDATE schema_version SET version = ?", (_INDEX_VERSION,))
+        conn.execute("UPDATE schema_version SET version = 2")
         conn.commit()
         logger.info("Migrated index schema v1 -> v2 (added taken_at/date_source columns).")
+
+    @staticmethod
+    def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
+        """Forget cached capture dates (see :data:`_INDEX_VERSION`); checksums are kept."""
+        conn.execute("UPDATE files SET taken_at = NULL, date_source = NULL")
+        conn.execute("UPDATE schema_version SET version = 3")
+        conn.commit()
+        logger.info("Migrated index schema v2 -> v3 (capture dates will be re-read).")
 
     def __enter__(self) -> IndexDB:
         self._conn = sqlite3.connect(self._db_path)
@@ -234,27 +260,38 @@ class IndexDB:
             self._conn.close()
             self._conn = None
 
+    _COLUMNS: Final = (
+        "relative_path, size, mtime_ns, hash_algo, digest, hashed_at, verified_at, "
+        "taken_at, date_source"
+    )
+
+    @staticmethod
+    def _to_entry(row: sqlite3.Row | tuple[Any, ...]) -> IndexEntry:
+        return IndexEntry(
+            relative_path=row[0],
+            size=row[1],
+            mtime_ns=row[2],
+            hash_algo=row[3],
+            digest=row[4],
+            hashed_at=datetime.fromisoformat(row[5]),
+            verified_at=datetime.fromisoformat(row[6]) if row[6] else None,
+            taken_at=datetime.fromisoformat(row[7]) if row[7] else None,
+            date_source=row[8],
+        )
+
     def get_all_entries(self) -> list[IndexEntry]:
         """Load every indexed file."""
-        conn = self._require_conn()
-        cur = conn.execute(
-            "SELECT relative_path, size, mtime_ns, hash_algo, digest, hashed_at, verified_at, "
-            "taken_at, date_source FROM files"
+        cur = self._require_conn().execute(f"SELECT {self._COLUMNS} FROM files")
+        return [self._to_entry(row) for row in cur.fetchall()]
+
+    def get(self, relative_path: str) -> IndexEntry | None:
+        """The record for one file, or ``None`` if it isn't indexed."""
+        row = (
+            self._require_conn()
+            .execute(f"SELECT {self._COLUMNS} FROM files WHERE relative_path = ?", (relative_path,))
+            .fetchone()
         )
-        return [
-            IndexEntry(
-                relative_path=row[0],
-                size=row[1],
-                mtime_ns=row[2],
-                hash_algo=row[3],
-                digest=row[4],
-                hashed_at=datetime.fromisoformat(row[5]),
-                verified_at=datetime.fromisoformat(row[6]) if row[6] else None,
-                taken_at=datetime.fromisoformat(row[7]) if row[7] else None,
-                date_source=row[8],
-            )
-            for row in cur.fetchall()
-        ]
+        return self._to_entry(row) if row is not None else None
 
     def upsert(self, entry: IndexEntry) -> None:
         """Insert or replace an entry."""
@@ -291,6 +328,22 @@ class IndexDB:
 # --- Hashing ---------------------------------------------------------------------
 
 
+def drop_page_cache(path: Path) -> None:
+    """Ask the OS to forget cached pages of ``path`` so the next read hits the disk.
+
+    Without this, re-hashing a file soon after reading or writing it only proves RAM is
+    consistent. Best effort: a no-op where ``posix_fadvise`` doesn't exist.
+    """
+    if not hasattr(os, "posix_fadvise"):
+        return
+    with contextlib.suppress(OSError):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+
+
 def _hash_file(path: Path, token: CancellableToken | None = None) -> bytes:
     """Compute the BLAKE2b digest of a file, streamed in chunks.
 
@@ -316,30 +369,57 @@ def _ensure_index_dir(root: Path) -> None:
     (root / _PHOTORGANIZER_DIR).mkdir(exist_ok=True)
 
 
-def _discover_files(root: Path) -> Iterator[tuple[Path, int, int]]:
-    """Yield ``(path, size, mtime_ns)`` for supported files under ``root``.
+@dataclass(slots=True)
+class _Unreadable:
+    """Paths (relative to the root) that exist but could not be examined."""
 
-    Excludes ``.photorganizer/``. Directory symlinks are not followed (loop risk);
-    file symlinks are skipped entirely. Unreadable entries are skipped with a warning.
+    dirs: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
+
+    def covers(self, relative_path: str) -> bool:
+        """Whether ``relative_path`` is unreadable itself or sits below an unreadable folder."""
+        return relative_path in self.files or any(
+            relative_path.startswith(f"{d}/") for d in self.dirs
+        )
+
+
+def _discover_files(
+    root: Path, unreadable: _Unreadable | None = None
+) -> Iterator[tuple[Path, int, int]]:
+    """Yield ``(path, size, mtime_ns)`` for every indexable file under ``root``.
+
+    Excludes the state directory and OS litter. Symlinks are skipped entirely. Anything that
+    exists but can't be examined is recorded in ``unreadable``. If the root itself can't be
+    listed this raises: an unreachable drive must not index as an empty library.
     """
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirpath_p = Path(dirpath)
-        if dirpath_p == root:
-            dirnames[:] = [d for d in dirnames if d != _PHOTORGANIZER_DIR]
+    problems = unreadable if unreadable is not None else _Unreadable()
 
-        for name in filenames:
-            path = dirpath_p / name
+    def on_error(exc: OSError) -> None:
+        folder = Path(exc.filename) if exc.filename else root
+        if folder == root:
+            raise exc
+        problems.dirs.append(folder.relative_to(root).as_posix())
+        logger.warning("Cannot read folder %s: %s", folder, exc)
+
+    for path in walk_files(root, on_error=on_error):
+        try:
             if path.is_symlink():
                 logger.debug("Skipping symlink %s", path)
                 continue
-            if path.suffix.lower() not in SUPPORTED:
-                continue
-            try:
-                stat = path.stat()
-            except OSError as exc:
-                logger.warning("Skipping unreadable %s: %s", path, exc)
-                continue
-            yield path, stat.st_size, stat.st_mtime_ns
+            stat = path.stat()
+        except OSError as exc:
+            problems.files.append(path.relative_to(root).as_posix())
+            logger.warning("Cannot read %s: %s", path, exc)
+            continue
+        yield path, stat.st_size, stat.st_mtime_ns
+
+
+def _capture_date(path: Path) -> tuple[datetime | None, DateSource | None]:
+    """Capture date and its source for media; ``(None, None)`` for anything else."""
+    if MediaKind.from_suffix(path.suffix) is None:
+        return None, None
+    result = resolve_taken_date(path)
+    return result.taken, result.source
 
 
 def _backfill_missing_dates(db: IndexDB, root: Path, token: CancellableToken) -> int:
@@ -349,26 +429,18 @@ def _backfill_missing_dates(db: IndexDB, root: Path, token: CancellableToken) ->
     resolves the date of every new/changed file as it hashes it, so this only ever has
     work to do right after a v1 -> v2 schema migration (see :meth:`IndexDB._ensure_schema`).
     """
-    stale = [e for e in db.get_all_entries() if e.taken_at is None]
+    stale = [
+        e
+        for e in db.get_all_entries()
+        if e.taken_at is None and MediaKind.from_suffix(Path(e.relative_path).suffix) is not None
+    ]
     count = 0
     batch = 0
     for entry in stale:
         if token.is_cancelled():
             break
-        date_result = resolve_taken_date(root / entry.relative_path)
-        db.upsert(
-            IndexEntry(
-                relative_path=entry.relative_path,
-                size=entry.size,
-                mtime_ns=entry.mtime_ns,
-                hash_algo=entry.hash_algo,
-                digest=entry.digest,
-                hashed_at=entry.hashed_at,
-                verified_at=entry.verified_at,
-                taken_at=date_result.taken,
-                date_source=date_result.source,
-            )
-        )
+        taken_at, date_source = _capture_date(root / entry.relative_path)
+        db.upsert(replace(entry, taken_at=taken_at, date_source=date_source))
         count += 1
         batch += 1
         if batch >= _BATCH_SIZE:
@@ -390,6 +462,36 @@ def index_exists(root: Path) -> bool:
     return (root / _INDEX_FILENAME).exists()
 
 
+def digest_lookup(root: Path) -> Callable[[Path], str | None]:
+    """A cheap ``path -> hex digest`` function backed by the index; never hashes anything.
+
+    Returns ``None`` for files the index doesn't know or that changed since they were indexed.
+    Destructive operations pass this to the trash so its manifest records *which* content was
+    deleted, letting a later sync tell a deliberate deletion from a lost file.
+    """
+    known: dict[str, IndexEntry] = {}
+    if index_exists(root):
+        try:
+            with IndexDB(root) as db:
+                known = {e.relative_path: e for e in db.get_all_entries()}
+        except (sqlite3.Error, ValueError) as exc:
+            logger.warning("Cannot read index at %s: %s", root / _INDEX_FILENAME, exc)
+
+    def lookup(path: Path) -> str | None:
+        try:
+            entry = known.get(path.relative_to(root).as_posix())
+            if entry is None:
+                return None
+            stat = path.stat()
+        except (OSError, ValueError):
+            return None
+        if stat.st_size != entry.size or stat.st_mtime_ns != entry.mtime_ns:
+            return None
+        return entry.digest.hex()
+
+    return lookup
+
+
 # --- Public API ----------------------------------------------------------------------
 
 
@@ -404,17 +506,28 @@ def update(
     New files are hashed and added, changed files (size or mtime differs) are
     re-hashed, deleted files are dropped from the index, and unchanged files are
     left alone — the fast path that makes daily use viable on large libraries.
+
+    Files and folders that exist but can't be read are listed in the report and their index
+    rows are kept: callers must check ``failed_files``/``unreadable_dirs`` before concluding
+    anything from what the index does or doesn't contain.
     """
     token = is_cancelled if is_cancelled is not None else _null_token
     _ensure_index_dir(root)
     report = UpdateReport()
     start = time.time()
 
+    unreadable = _Unreadable()
     disk_files: dict[str, tuple[Path, int, int]] = {}
-    for path, size, mtime_ns in _discover_files(root):
+    for path, size, mtime_ns in _discover_files(root, unreadable):
         if token.is_cancelled():
             return report
         disk_files[path.relative_to(root).as_posix()] = (path, size, mtime_ns)
+
+    report.unreadable_dirs = sorted(unreadable.dirs)
+    report.failed_files = sorted(unreadable.files)
+    report.failed = len(report.failed_files)
+    for folder in report.unreadable_dirs:
+        log_and_report(logger, progress, logging.ERROR, f"Cannot read folder: {folder}")
 
     with IndexDB(root) as db:
         indexed = {e.relative_path: e for e in db.get_all_entries()}
@@ -424,7 +537,7 @@ def update(
             for rel, (_, size, mtime_ns) in disk_files.items()
             if rel not in indexed or indexed[rel].size != size or indexed[rel].mtime_ns != mtime_ns
         ]
-        deleted = [rel for rel in indexed if rel not in disk_files]
+        deleted = [rel for rel in indexed if rel not in disk_files and not unreadable.covers(rel)]
 
         progress.on_start(len(to_hash), 0)
         batch = 0
@@ -452,7 +565,7 @@ def update(
             # Resolved once, here, while the file is already being read for its hash — this
             # is what makes the dashboard's stats "instant" from the index (no per-refresh
             # EXIF re-read). See DateSource for what each source means.
-            date_result = resolve_taken_date(path)
+            taken_at, date_source = _capture_date(path)
 
             db.upsert(
                 IndexEntry(
@@ -463,8 +576,8 @@ def update(
                     digest=digest,
                     hashed_at=datetime.now(UTC),
                     verified_at=None,
-                    taken_at=date_result.taken,
-                    date_source=date_result.source,
+                    taken_at=taken_at,
+                    date_source=date_source,
                 )
             )
             progress.on_file(path, size)
@@ -516,6 +629,7 @@ def verify(
     run stays cheap.
     """
     token = is_cancelled if is_cancelled is not None else _null_token
+    _ensure_index_dir(root)
     report = VerifyReport()
     start = time.time()
     cutoff = datetime.now(UTC) - since if since else None
@@ -552,6 +666,7 @@ def verify(
                 continue
 
             try:
+                drop_page_cache(path)
                 actual_digest = _hash_file(path, token)
             except _Cancelled:
                 break
@@ -582,17 +697,7 @@ def verify(
                 continue
 
             report.verified += 1
-            db.upsert(
-                IndexEntry(
-                    relative_path=entry.relative_path,
-                    size=entry.size,
-                    mtime_ns=entry.mtime_ns,
-                    hash_algo=entry.hash_algo,
-                    digest=entry.digest,
-                    hashed_at=entry.hashed_at,
-                    verified_at=datetime.now(UTC),
-                )
-            )
+            db.upsert(replace(entry, verified_at=datetime.now(UTC)))
             batch += 1
             if batch >= _BATCH_SIZE:
                 db.commit()

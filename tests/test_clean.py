@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, TiffImagePlugin
 
 from photorganizer.core import clean
 
@@ -108,10 +108,61 @@ def test_clean_pairs_removes_jpg_keeps_raw(tmp_path: Path) -> None:
     assert lone.exists()
 
 
-def test_pair_base_name_strips_img_suffix() -> None:
-    assert clean._pair_base_name("IMG_1234_5678_1.dng") == "IMG_1234_5678"
-    assert clean._pair_base_name("IMG_1234_5678.jpg") == "IMG_1234_5678"
-    assert clean._pair_base_name("vacation.jpg") == "vacation"
+def _dated_jpeg(path: Path, taken: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[36867] = taken
+    Image.new("RGB", (8, 8)).save(path, exif=exif)
+    return path
+
+
+def _dated_dng(path: Path, taken: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tags = TiffImagePlugin.ImageFileDirectory_v2()
+    tags[0x8769] = {36867: taken}
+    Image.new("RGB", (8, 8)).save(path, "TIFF", tiffinfo=tags)
+    return path
+
+
+def test_pairs_only_match_within_a_folder(tmp_path: Path) -> None:
+    """Camera counters repeat: VX000001 from 2019 is not VX000001 from 2022."""
+    _dated_jpeg(tmp_path / "2019" / "VX000001.JPG", "2019:06:01 10:00:00")
+    _dated_dng(tmp_path / "2022" / "VX000001.DNG", "2022:06:01 10:00:00")
+    assert clean.find_dng_jpg_pairs(tmp_path) == []
+
+
+def test_pairs_need_the_same_capture_time(tmp_path: Path) -> None:
+    _dated_jpeg(tmp_path / "VX1.JPG", "2022:06:01 10:00:00")
+    _dated_dng(tmp_path / "VX1.DNG", "2022:06:01 10:00:01")
+    _dated_jpeg(tmp_path / "VX2.JPG", "2022:06:01 10:00:00")
+    _dated_dng(tmp_path / "VX2.DNG", "2022:06:21 17:00:00")
+    assert [p.jpg.name for p in clean.find_dng_jpg_pairs(tmp_path)] == ["VX1.JPG"]
+
+
+def test_numbered_copy_is_not_a_pair(tmp_path: Path) -> None:
+    """``_1`` is what the organizer appends to a *different* photo with the same name."""
+    _flat_jpeg(tmp_path / "IMG_1234_5678.jpg")
+    (tmp_path / "IMG_1234_5678_1.dng").write_bytes(b"raw-bytes")
+    assert clean.find_dng_jpg_pairs(tmp_path) == []
+
+
+def test_mac_metadata_or_empty_file_does_not_count_as_the_raw(tmp_path: Path) -> None:
+    _flat_jpeg(tmp_path / "a.jpg")
+    (tmp_path / "a.DNG").write_bytes(b"\x00\x05\x16\x07" + b"\x00" * 4092)
+    _flat_jpeg(tmp_path / "b.jpg")
+    (tmp_path / "b.dng").write_bytes(b"")
+    assert clean.find_dng_jpg_pairs(tmp_path) == []
+
+
+def test_cleaned_file_is_recorded_with_its_checksum(tmp_path: Path) -> None:
+    """So that sync can tell a deliberate deletion from a lost file."""
+    from photorganizer.core import index, trash
+
+    _flat_jpeg(tmp_path / "a.jpg")
+    (tmp_path / "a.dng").write_bytes(b"raw-bytes")
+    index.update(tmp_path)
+    clean.clean_dng_jpg_pairs(tmp_path, delete=True)
+    assert {path for path, _checksum in trash.deleted_files(tmp_path)} == {"a.jpg"}
 
 
 def test_unreadable_image_is_skipped_not_deleted(tmp_path: Path) -> None:
@@ -122,3 +173,48 @@ def test_unreadable_image_is_skipped_not_deleted(tmp_path: Path) -> None:
     # Bogus file can't be scored (inf) -> never flagged blurry, never deleted.
     candidates = clean.find_blurry_images(tmp_path, threshold=100.0)
     assert bogus not in {c.path for c in candidates}
+
+
+# --- Acting on what was reviewed, and stopping --------------------------------------------
+
+
+class _StopAfter:
+    """A cancellation token that lets ``count`` checks through."""
+
+    def __init__(self, count: int) -> None:
+        self.left = count
+
+    def is_cancelled(self) -> bool:
+        self.left -= 1
+        return self.left < 0
+
+
+def test_reviewed_candidates_are_not_searched_again(tmp_path: Path) -> None:
+    listed = _flat_jpeg(tmp_path / "listed.jpg", (50, 50))
+    candidates = clean.find_small_images(tmp_path)
+    late = _flat_jpeg(tmp_path / "late.jpg", (50, 50))
+    result = clean.clean_small_images(tmp_path, candidates=candidates, delete=True)
+    assert result.processed == 1
+    assert not listed.exists()
+    assert late.exists()
+
+
+def test_reviewed_jpg_stays_when_its_raw_has_gone(tmp_path: Path) -> None:
+    jpg = _flat_jpeg(tmp_path / "a.jpg", (50, 50))
+    raw = tmp_path / "a.dng"
+    raw.write_bytes(b"raw")
+    candidates = clean.find_dng_jpg_pairs(tmp_path)
+    assert len(candidates) == 1
+    raw.unlink()
+    result = clean.clean_dng_jpg_pairs(tmp_path, candidates=candidates, delete=True)
+    assert result.processed == 0
+    assert jpg.exists()
+
+
+def test_search_stops_when_cancelled(tmp_path: Path) -> None:
+    for i in range(5):
+        _flat_jpeg(tmp_path / f"{i}.jpg", (50, 50))
+        (tmp_path / f"{i}.dng").write_bytes(b"raw")
+    assert len(clean.find_small_images(tmp_path, is_cancelled=_StopAfter(2))) == 2
+    assert len(clean.find_blurry_images(tmp_path, is_cancelled=_StopAfter(2))) <= 2
+    assert len(clean.find_dng_jpg_pairs(tmp_path, is_cancelled=_StopAfter(2))) == 2

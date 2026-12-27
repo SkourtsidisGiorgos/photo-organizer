@@ -63,7 +63,6 @@ class SettingsKey:
     LOG_LEVEL: Final = "log_level"
     THEME: Final = "theme"
     LAST_TRASH_ROOT: Final = "last_trash_root"
-    TRASH_BACKEND: Final = "trash_backend"
     TRASH_RETENTION_DAYS: Final = "trash_retention_days"
     LAST_DASHBOARD_ROOT: Final = "last_dashboard_root"
     LAST_GALLERY_ROOT: Final = "last_gallery_root"
@@ -95,7 +94,6 @@ _DEFAULTS: dict[str, Any] = {
     SettingsKey.LOG_LEVEL: "Info",
     SettingsKey.THEME: "Light",
     SettingsKey.LAST_TRASH_ROOT: "",
-    SettingsKey.TRASH_BACKEND: "managed",
     SettingsKey.TRASH_RETENTION_DAYS: 30,
     SettingsKey.LAST_DASHBOARD_ROOT: "",
     SettingsKey.LAST_GALLERY_ROOT: "",
@@ -103,12 +101,6 @@ _DEFAULTS: dict[str, Any] = {
     SettingsKey.GALLERY_SORT: "taken",
     SettingsKey.GALLERY_CACHE_MAX_MB: thumbnails.DEFAULT_MAX_CACHE_BYTES // (1024 * 1024),
 }
-
-#: Trash backend choices offered by the Settings selector: (display label, stored value).
-TRASH_BACKENDS: tuple[tuple[str, str], ...] = (
-    ("Managed (supports Undo)", "managed"),
-    ("OS trash / recycle bin", "os"),
-)
 
 #: Log-level names offered by the Settings selector, mapped to ``logging`` levels.
 LOG_LEVELS: tuple[tuple[str, int], ...] = (
@@ -282,9 +274,7 @@ class SettingsView:
         organize_form.addRow("Example:", self.template_example_label)
         self._on_template_changed()
 
-        self.pair_companions_check = QCheckBox(
-            "Keep RAW+JPG, Live Photos, and sidecars together"
-        )
+        self.pair_companions_check = QCheckBox("Keep RAW+JPG, Live Photos, and sidecars together")
         self.pair_companions_check.setToolTip(
             "Group same-basename companions (RAW+JPG, HEIC/JPG+.mov, .xmp/.aae sidecars) so "
             "they file into the same folder and rename together on collision."
@@ -331,12 +321,6 @@ class SettingsView:
         trash_layout.addLayout(trash_root_row)
 
         trash_form = QFormLayout()
-        self.trash_backend_combo = QComboBox()
-        for label, value in TRASH_BACKENDS:
-            self.trash_backend_combo.addItem(label, value)
-        self._select_data(self.trash_backend_combo, store.get_str(SettingsKey.TRASH_BACKEND))
-        trash_form.addRow("Backend:", self.trash_backend_combo)
-
         self.trash_retention_spin = QSpinBox()
         self.trash_retention_spin.setRange(1, 3650)
         self.trash_retention_spin.setSuffix(" day(s)")
@@ -509,9 +493,11 @@ class SettingsView:
             self.cache_size_label.setText("Select a folder to see its thumbnail cache size.")
             return
         thumbs_dir = thumbnails.cache_dir_for(root)
-        total = sum(
-            f.stat().st_size for f in thumbs_dir.rglob("*.jpg") if f.is_file()
-        ) if thumbs_dir.is_dir() else 0
+        total = (
+            sum(f.stat().st_size for f in thumbs_dir.rglob("*.jpg") if f.is_file())
+            if thumbs_dir.is_dir()
+            else 0
+        )
         self.cache_size_label.setText(f"Thumbnail cache size: {humanize.naturalsize(total)}")
 
     def _on_evict_cache(self) -> None:
@@ -586,7 +572,6 @@ class SettingsView:
                 SettingsKey.PAIR_COMPANIONS: self.pair_companions_check.isChecked(),
                 SettingsKey.THEME: self.theme_combo.currentText(),
                 SettingsKey.LOG_LEVEL: self.log_level_combo.currentText(),
-                SettingsKey.TRASH_BACKEND: self.trash_backend_combo.currentData(),
                 SettingsKey.TRASH_RETENTION_DAYS: self.trash_retention_spin.value(),
                 SettingsKey.LAST_TRASH_ROOT: self.trash_root_edit.text().strip(),
                 SettingsKey.GALLERY_CACHE_MAX_MB: self.cache_max_spin.value(),

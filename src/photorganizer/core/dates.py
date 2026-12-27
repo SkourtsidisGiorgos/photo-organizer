@@ -1,32 +1,29 @@
 """Resolve the capture date of a media file.
 
 This is the most important behavior in the app: the resolved date drives the destination
-folder layout. The resolution order is ported verbatim from the legacy ``photo_organizer.py``
-(``get_exif_date_pillow`` -> ``get_exif_date_exiftool`` -> ``get_file_date``), extended in
-prompt 09 with an XMP-sidecar fallback and timezone/subsecond refinement:
+folder layout. What matters is the **wall-clock time where the photo was taken** — a New Year's
+Eve photo belongs in December wherever it was shot. In order of preference:
 
-1. **EXIF via Pillow** for raster images (tags DateTimeOriginal, DateTimeDigitized, DateTime,
-   in that order).
-2. **exiftool** for RAW, video, and images Pillow couldn't date (DateTimeOriginal, CreateDate,
-   MediaCreateDate, TrackCreateDate).
+1. **EXIF via Pillow** for images and TIFF-based RAW files (tags DateTimeOriginal,
+   DateTimeDigitized, DateTime, in that order).
+2. **exiftool** for video, other RAW files, and images Pillow couldn't date.
 3. **``.xmp`` sidecar** (same basename): ``photoshop:DateCreated`` / ``xmp:CreateDate``.
-4. **Filesystem time** (st_ctime on Windows, else st_mtime).
-5. **``datetime.now()``** as an absolute last resort.
+4. **The file name**, when it carries a timestamp (``IMG-20190615-WA0001.jpg``). Messaging apps
+   strip the metadata but keep the date there.
+5. **Filesystem time** — the date of the last copy, as often as not.
+6. **``datetime.now()``** as an absolute last resort.
 
-Timezone/subsecond refinement (prompt 09) only ever changes behavior when the metadata
-*separately* reports an offset or subsecond value:
+Time zones:
 
-- A **naive** timestamp (no offset info at all — today's overwhelming default, and every
-  pre-existing fixture) takes the exact same code path as before.
-- A timestamp whose string already **embeds** a ``+TZ``/``-TZ`` suffix keeps the legacy
-  behavior of stripping it and reading the digits literally (this is what the original
-  ``test_exiftool_used_for_raw`` fixture exercises and must keep doing).
-- Only when a *separate* ``OffsetTime*`` field is reported alongside a naive base value do we
-  treat the base as UTC and shift it by that offset to land on the correct local wall-clock
-  day (e.g. a video's ``CreateDate``/``OffsetTimeDigitized`` pair near midnight must not land
-  in the wrong month).
-- ``SubSecTime*``/``SubSecDateTimeOriginal`` values refine ordering to the microsecond for
-  burst sequences, when present.
+- EXIF date tags *are* local wall-clock time. ``OffsetTime*`` says how that relates to UTC; it
+  must never be added to the time. The same goes for an offset embedded in the value
+  (``...12:00:00-05:00``): the digits are already local.
+- QuickTime/MP4 creation dates are **UTC** by specification, with no hint of the local time. If
+  the file name has the phone's own timestamp for the same clip, that is the local time;
+  otherwise the date is converted to this computer's time zone. Apple's ``CreationDate`` field
+  carries real local time and wins over both.
+
+``SubSecTime*`` values refine ordering to the microsecond for burst sequences, when present.
 
 ``resolve_taken_date`` never raises and always returns a :class:`DateResult`; every problem is
 logged (never printed).
@@ -40,12 +37,12 @@ import os
 import re
 import subprocess
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from PIL import Image
 
-from photorganizer.models import IMAGE_FORMATS, DateResult
+from photorganizer.models import IMAGE_FORMATS, RAW_FORMATS, VIDEO_FORMATS, DateResult
 
 logger = logging.getLogger(__name__)
 
@@ -56,50 +53,42 @@ _EXIF_DATE_TAGS: tuple[int, ...] = (
     306,  # DateTime
 )
 
-# EXIF tag IDs for the OffsetTime*/SubSecTime* siblings of each date tag above (prompt 09).
-_EXIF_OFFSET_TAGS: dict[int, int] = {
-    36867: 36881,  # DateTimeOriginal -> OffsetTimeOriginal
-    36868: 36882,  # DateTimeDigitized -> OffsetTimeDigitized
-    306: 36880,  # DateTime -> OffsetTime
-}
+# The Exif sub-IFD, where every date tag except DateTime lives.
+_EXIF_IFD = 0x8769
+# EXIF tag IDs for the SubSecTime* sibling of each date tag above.
 _EXIF_SUBSEC_TAGS: dict[int, int] = {
     36867: 37521,  # DateTimeOriginal -> SubSecTimeOriginal
     36868: 37522,  # DateTimeDigitized -> SubSecTimeDigitized
     306: 37520,  # DateTime -> SubSecTime
 }
 
-# exiftool fields checked in priority order.
+# exiftool fields checked in priority order. CreationDate is Apple's local-time video field.
 _EXIFTOOL_DATE_FIELDS: tuple[str, ...] = (
+    "SubSecDateTimeOriginal",
     "DateTimeOriginal",
+    "CreationDate",
     "CreateDate",
     "MediaCreateDate",
     "TrackCreateDate",
 )
-
-# exiftool OffsetTime*/SubSecTime* sibling fields for the two EXIF-backed date fields above
-# (MediaCreateDate/TrackCreateDate are QuickTime composites with no matching offset tag).
-_EXIFTOOL_OFFSET_FIELDS: dict[str, str] = {
-    "DateTimeOriginal": "OffsetTimeOriginal",
-    "CreateDate": "OffsetTimeDigitized",
-}
 _EXIFTOOL_SUBSEC_FIELDS: dict[str, str] = {
     "DateTimeOriginal": "SubSecTimeOriginal",
     "CreateDate": "SubSecTimeDigitized",
 }
-# Extra fields requested from exiftool purely to feed the refinement above; harmless (and
-# simply absent from the payload) for files/exiftool versions that don't report them.
-_EXIFTOOL_EXTRA_FIELDS: tuple[str, ...] = (
-    "SubSecDateTimeOriginal",
-    "OffsetTimeOriginal",
-    "OffsetTimeDigitized",
-    "OffsetTime",
-    "SubSecTimeOriginal",
-    "SubSecTimeDigitized",
-    "SubSecTime",
+# Fields that hold UTC when they come from a QuickTime-family container.
+_QUICKTIME_UTC_FIELDS: frozenset[str] = frozenset(
+    {"CreateDate", "MediaCreateDate", "TrackCreateDate"}
 )
+_QUICKTIME_SUFFIXES: frozenset[str] = frozenset({".mov", ".mp4", ".m4v", ".3gp", ".3g2"})
+# A video's own name and its UTC metadata describe the same clip if they are this close: the
+# largest UTC offset is 14 h, and phones stamp the metadata when recording *ends*.
+_SAME_CLIP_WINDOW = timedelta(hours=20)
 
-# Standard EXIF/exiftool datetime format: "YYYY:MM:DD HH:MM:SS".
-_EXIF_DATETIME_FORMAT = "%Y:%m:%d %H:%M:%S"
+# Image formats Pillow may lack a decoder for; failing to open one is not worth a warning.
+_MAYBE_PILLOW: frozenset[str] = frozenset({".heic", ".heif", ".avif"})
+
+# Digital capture dates before this are an unset clock, not history.
+_MIN_YEAR = 1971
 
 # Cap each per-file exiftool call so one wedged invocation can't stall a whole scan.
 _EXIFTOOL_TIMEOUT = 10.0
@@ -107,19 +96,24 @@ _EXIFTOOL_TIMEOUT = 10.0
 # Cached exiftool availability so we probe the binary once, not once per file.
 _exiftool_available: bool | None = None
 _exiftool_hint_logged = False
+_exiftool_blocked_logged = False
 
-# --- Timezone / subsecond refinement helpers (prompt 09) -----------------------------
+# An EXIF/exiftool datetime: "YYYY:MM:DD HH:MM:SS", optional fraction, optional UTC offset.
+_EXIF_DATETIME_RE = re.compile(
+    r"^(\d{4})[:/-](\d{2})[:/-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?"
+    r"\s*(Z|[+-]\d{2}:?\d{2})?$"
+)
 
-# Matches an offset already embedded at the end of a raw EXIF/exiftool datetime string
-# (e.g. "...12:00:00+02:00") — such values keep the legacy stripped-literal behavior.
-_INLINE_OFFSET_RE = re.compile(r"[+-]\d{2}:?\d{2}$")
-# A standalone OffsetTime*/OffsetTimeOriginal-style value, e.g. "+09:00", "-0500", "Z".
-_OFFSET_VALUE_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
-# The exiftool "SubSecDateTimeOriginal" composite: base datetime, optional fractional
-# seconds, optional trailing offset (offset is ignored — same literal-digits philosophy as
-# the legacy inline-offset stripping).
-_SUBSEC_COMPOSITE_RE = re.compile(
-    r"^(?P<base>\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2})(?:\.(?P<frac>\d+))?(?:[+-]\d{2}:?\d{2}|Z)?$"
+# Timestamps embedded in file names. Bounded by non-digits, so ids and phone numbers that
+# merely contain a plausible date don't match.
+_COMPACT_NAME_RE = re.compile(  # IMG_20240131_235959, PXL_20240131_235959123, IMG-20240131-WA0001
+    r"(?<!\d)((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])"
+    r"(?:[-_ T.]?([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?:\d{3})?)?(?!\d)"
+)
+# Screenshot_2024-01-31-23-59-59, WhatsApp Image 2024-01-31 at 23.59.59
+_DASHED_NAME_RE = re.compile(
+    r"(?<!\d)((?:19|20)\d{2})[-_.](0[1-9]|1[0-2])[-_.](0[1-9]|[12]\d|3[01])"
+    r"(?:(?:[-_ T.]| at )(\d{1,2})[-_.:h]?([0-5]\d)[-_.:m]?([0-5]\d)(?:\s?([AaPp])[Mm])?)?(?!\d)"
 )
 
 # --- XMP sidecar date fields, in priority order (prompt 09) ---------------------------
@@ -128,9 +122,10 @@ _XMP_DATE_FIELDS: tuple[str, ...] = ("DateCreated", "CreateDate")
 
 def reset_exiftool_cache() -> None:
     """Clear the cached exiftool-availability probe (used by tests)."""
-    global _exiftool_available, _exiftool_hint_logged
+    global _exiftool_available, _exiftool_hint_logged, _exiftool_blocked_logged
     _exiftool_available = None
     _exiftool_hint_logged = False
+    _exiftool_blocked_logged = False
 
 
 def _run_exiftool(
@@ -169,111 +164,42 @@ def _exiftool_is_available() -> bool:
     return _exiftool_available
 
 
-def _parse_exif_datetime(value: object) -> datetime | None:
-    """Parse a single EXIF/exiftool datetime value, stripping any ``+TZ`` suffix."""
-    if not isinstance(value, str) or not value:
-        return None
-    # Drop timezone offset if present (e.g. "2023:07:01 12:00:00+02:00").
-    date_str = value.split("+")[0].strip()
-    try:
-        return datetime.strptime(date_str, _EXIF_DATETIME_FORMAT)
-    except (ValueError, TypeError):
-        return None
-
-
 def _as_str(value: object) -> str | None:
     """Coerce a raw EXIF/exiftool value to ``str`` (decoding bytes), or ``None``."""
     if isinstance(value, bytes):
         value = value.decode(errors="ignore")
-    return value if isinstance(value, str) else None
+    return value.strip(" \t\r\n\x00") if isinstance(value, str) else None
 
 
-def _has_inline_offset(value: str) -> bool:
-    """Whether ``value`` already embeds a ``+TZ``/``-TZ`` suffix (legacy stripping applies)."""
-    return bool(_INLINE_OFFSET_RE.search(value.strip()))
-
-
-def _parse_offset_delta(value: object) -> timedelta | None:
-    """Parse a standalone ``OffsetTime*`` value (e.g. ``"+09:00"``) into a :class:`timedelta`."""
-    text = _as_str(value)
-    if text is None:
+def _parse_micros(value: object) -> int | None:
+    """Parse fractional-second digits (``"12"`` = 0.12 s) into microseconds."""
+    text = _as_str(value if not isinstance(value, int) else str(value))
+    if not text or not text.isdigit():
         return None
-    text = text.strip()
-    if text.upper() == "Z":
-        return timedelta(0)
-    match = _OFFSET_VALUE_RE.match(text)
-    if not match:
-        return None
-    sign, hours, minutes = match.groups()
-    delta = timedelta(hours=int(hours), minutes=int(minutes))
-    return -delta if sign == "-" else delta
+    return int((text + "000000")[:6])
 
 
-def _parse_subsec_micros(value: object) -> int | None:
-    """Parse a ``SubSecTime*`` value (fractional-second digits) into microseconds."""
-    text = _as_str(value)
-    if text is None:
-        return None
-    digits = text.strip()
-    if not digits or not digits.isdigit():
-        return None
-    return int((digits + "000000")[:6])
+def _parse_exif_datetime(value: object, subsec: object = None) -> datetime | None:
+    """Parse an EXIF/exiftool datetime to its literal wall-clock digits.
 
-
-def _refine_datetime(
-    raw_value: object,
-    offset_value: object = None,
-    subsec_value: object = None,
-) -> datetime | None:
-    """Parse a date field, refining it with an optional subsecond and timezone offset.
-
-    A bare naive timestamp (no ``offset_value`` reported at all) takes the exact same code
-    path as :func:`_parse_exif_datetime` always has. A timestamp that already embeds its own
-    ``+TZ``/``-TZ`` suffix also keeps the legacy stripped-literal behavior (a *separately*
-    reported offset is only applied when the base string is naive), which is what
-    ``test_exiftool_used_for_raw`` requires.
-    """
-    base = _parse_exif_datetime(raw_value)
-    if base is None:
-        return None
-
-    if subsec_value is not None:
-        micros = _parse_subsec_micros(subsec_value)
-        if micros is not None:
-            base = base.replace(microsecond=micros)
-
-    if offset_value is None:
-        return base
-    raw_text = _as_str(raw_value)
-    if raw_text is not None and _has_inline_offset(raw_text):
-        return base
-
-    delta = _parse_offset_delta(offset_value)
-    if delta is None:
-        return base
-    return base + delta
-
-
-def _parse_subsec_composite(value: object) -> datetime | None:
-    """Parse the exiftool ``SubSecDateTimeOriginal`` composite (base + fractional seconds).
-
-    Any trailing offset in the composite is ignored (same literal-digits philosophy as the
-    legacy inline-offset stripping) — this only ever refines ordering within a burst.
+    A UTC offset is recognized and dropped: it annotates the time, it doesn't modify it.
     """
     text = _as_str(value)
-    if text is None:
+    match = _EXIF_DATETIME_RE.match(text) if text else None
+    if match is None:
         return None
-    match = _SUBSEC_COMPOSITE_RE.match(text.strip())
-    if not match:
-        return None
+    *digits, fraction, _offset = match.groups()
+    micros = _parse_micros(fraction) or _parse_micros(subsec) or 0
+    year, month, day, hour, minute, second = (int(d) for d in digits)
     try:
-        parsed = datetime.strptime(match.group("base"), _EXIF_DATETIME_FORMAT)
-    except ValueError:
+        return datetime(year, month, day, hour, minute, second, micros)
+    except ValueError:  # e.g. the "0000:00:00 00:00:00" cameras write when the clock is unset
         return None
-    frac = match.group("frac")
-    if frac:
-        parsed = parsed.replace(microsecond=int((frac + "000000")[:6]))
-    return parsed
+
+
+def _utc_to_local(value: datetime) -> datetime:
+    """Convert naive UTC to naive local time on this computer."""
+    return value.replace(tzinfo=UTC).astimezone().replace(tzinfo=None)
 
 
 def get_exif_date_pillow(path: Path) -> datetime | None:
@@ -283,60 +209,118 @@ def get_exif_date_pillow(path: Path) -> datetime | None:
         return None
     try:
         with Image.open(path) as img:
-            getexif = getattr(img, "_getexif", None)
-            exif = getexif() if callable(getexif) else None
-            if not exif:
+            main = img.getexif()
+            if not main:
                 return None
-            for tag in _EXIF_DATE_TAGS:
-                if tag in exif:
-                    offset_value = exif.get(_EXIF_OFFSET_TAGS.get(tag, -1))
-                    subsec_value = exif.get(_EXIF_SUBSEC_TAGS.get(tag, -1))
-                    parsed = _refine_datetime(exif[tag], offset_value, subsec_value)
-                    if parsed is not None:
-                        return parsed
+            tags = {**main, **main.get_ifd(_EXIF_IFD)}
+        for tag in _EXIF_DATE_TAGS:
+            parsed = _parse_exif_datetime(tags.get(tag), tags.get(_EXIF_SUBSEC_TAGS[tag]))
+            if parsed is not None:
+                return parsed
     except Exception as exc:  # Pillow raises a wide variety of errors on bad files.
-        logger.warning("Could not read EXIF from %s: %s", path, exc)
+        # Pillow can't open every RAW/HEIC flavour, and exiftool gets its turn next.
+        expected = path.suffix.lower() in RAW_FORMATS or path.suffix.lower() in _MAYBE_PILLOW
+        level = logging.DEBUG if expected else logging.WARNING
+        logger.log(level, "Could not read EXIF from %s: %s", path, exc)
     return None
 
 
-def get_exif_date_exiftool(path: Path) -> datetime | None:
-    """Extract a capture date via exiftool, or ``None`` if unavailable/missing."""
-    if not _exiftool_is_available():
-        return None
+def _warn_exiftool_blocked(path: Path) -> None:
+    """Say (once) that exiftool runs but can't see the user's files."""
+    global _exiftool_blocked_logged
+    if not _exiftool_blocked_logged:
+        _exiftool_blocked_logged = True
+        logger.warning(
+            "exiftool cannot see %s although the file exists. It is probably sandboxed (snap, "
+            "firejail), so videos and some RAW files will be dated by file name or file time.",
+            path,
+        )
+
+
+def _read_exiftool(path: Path) -> dict[str, object]:
+    """Run exiftool on one file and return the requested fields (empty on any problem)."""
     try:
         result = _run_exiftool(
             [
                 "-json",
                 *(f"-{f}" for f in _EXIFTOOL_DATE_FIELDS),
-                *(f"-{f}" for f in _EXIFTOOL_EXTRA_FIELDS),
-                str(path),
+                *(f"-{f}" for f in _EXIFTOOL_SUBSEC_FIELDS.values()),
+                str(path.absolute()),
             ],
             timeout=_EXIFTOOL_TIMEOUT,
         )
         if result.returncode != 0:
-            return None
+            if "not found" in (getattr(result, "stderr", None) or "") and path.exists():
+                _warn_exiftool_blocked(path)
+            return {}
         payload = json.loads(result.stdout)
-        if not payload:
-            return None
-        data = payload[0]
-
-        subsec_composite = data.get("SubSecDateTimeOriginal")
-        if subsec_composite:
-            parsed_composite = _parse_subsec_composite(subsec_composite)
-            if parsed_composite is not None:
-                return parsed_composite
-
-        for field in _EXIFTOOL_DATE_FIELDS:
-            value = data.get(field)
-            if value:
-                offset_value = data.get(_EXIFTOOL_OFFSET_FIELDS.get(field, ""))
-                subsec_value = data.get(_EXIFTOOL_SUBSEC_FIELDS.get(field, ""))
-                parsed = _refine_datetime(value, offset_value, subsec_value)
-                if parsed is not None:
-                    return parsed
-    except (subprocess.SubprocessError, json.JSONDecodeError, IndexError, KeyError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         logger.warning("exiftool failed for %s: %s", path, exc)
-    return None
+        return {}
+    data = payload[0] if isinstance(payload, list) and payload else None
+    return data if isinstance(data, dict) else {}
+
+
+def _exiftool_date(path: Path) -> tuple[datetime | None, bool]:
+    """Best exiftool date for ``path`` and whether that date is in UTC."""
+    if not _exiftool_is_available():
+        return None, False
+    data = _read_exiftool(path)
+    suffix = path.suffix.lower()
+    for name in _EXIFTOOL_DATE_FIELDS:
+        value = data.get(name)
+        parsed = _parse_exif_datetime(value, data.get(_EXIFTOOL_SUBSEC_FIELDS.get(name, "")))
+        if parsed is None or parsed.year < _MIN_YEAR:  # QuickTime's "unset" is 1904-01-01
+            continue
+        is_utc = (suffix in _QUICKTIME_SUFFIXES and name in _QUICKTIME_UTC_FIELDS) or (
+            suffix in VIDEO_FORMATS and str(value).endswith("Z")
+        )
+        return parsed, is_utc
+    return None, False
+
+
+def get_exif_date_exiftool(path: Path) -> datetime | None:
+    """Extract a (local) capture date via exiftool, or ``None`` if unavailable/missing."""
+    taken, is_utc = _exiftool_date(path)
+    return _utc_to_local(taken) if taken is not None and is_utc else taken
+
+
+def _date_in_name(path: Path) -> tuple[datetime | None, bool]:
+    """A timestamp embedded in the file name, and whether it includes the time of day."""
+    stem = path.stem
+    match = _COMPACT_NAME_RE.search(stem) or _DASHED_NAME_RE.search(stem)
+    if match is None:
+        return None, False
+    year, month, day, hour, minute, second, *rest = match.groups()
+    try:
+        if hour is None:
+            return datetime(int(year), int(month), int(day)), False
+        hours = int(hour)
+        if rest and rest[0]:  # 12-hour clock
+            hours = hours % 12 + (12 if rest[0] in "pP" else 0)
+        taken = datetime(int(year), int(month), int(day), hours, int(minute), int(second))
+    except ValueError:
+        return None, False
+    if stem.upper().startswith("PXL_"):  # Google Pixel names its files in UTC
+        taken = _utc_to_local(taken)
+    return taken, True
+
+
+def get_filename_date(path: Path) -> datetime | None:
+    """Capture date from a timestamp in the file name, or ``None``.
+
+    A name with only a date gets its time of day from the file's timestamp if that is from the
+    same day, else noon.
+    """
+    taken, has_time = _date_in_name(path)
+    if taken is None or taken > datetime.now() + timedelta(days=1):
+        return None
+    if has_time:
+        return taken
+    fallback = _filesystem_date(path)
+    if fallback is not None and fallback.date() == taken.date():
+        return fallback
+    return taken.replace(hour=12)
 
 
 def _parse_xmp_datetime(value: str) -> datetime | None:
@@ -395,12 +379,16 @@ def get_xmp_sidecar_date(path: Path) -> datetime | None:
 
 
 def _filesystem_date(path: Path) -> datetime | None:
-    """Capture date from filesystem timestamps (ctime on Windows, else mtime)."""
+    """Capture date from filesystem timestamps (the older of the two on Windows, else mtime).
+
+    Windows' ctime is the creation time, but of *this copy*: copying a photo resets it to now
+    while keeping mtime.
+    """
     try:
         stat = path.stat()
-        ts = stat.st_ctime if os.name == "nt" else stat.st_mtime
+        ts = min(stat.st_ctime, stat.st_mtime) if os.name == "nt" else stat.st_mtime
         return datetime.fromtimestamp(ts)
-    except OSError as exc:
+    except (OSError, OverflowError, ValueError) as exc:
         logger.warning("Could not read filesystem time for %s: %s", path, exc)
         return None
 
@@ -414,27 +402,38 @@ def resolve_taken_date(path: Path) -> DateResult:
     """
     suffix = path.suffix.lower()
 
-    # 1. EXIF via Pillow, for raster image formats only.
-    if suffix in IMAGE_FORMATS:
+    # 1. EXIF via Pillow. Most RAW formats are TIFF inside, so this usually works for them too
+    #    and saves starting an exiftool process per file.
+    if suffix in IMAGE_FORMATS or suffix in RAW_FORMATS:
         taken = get_exif_date_pillow(path)
         if taken is not None:
             return DateResult(taken=taken, source="exif")
 
-    # 2. exiftool, for RAW/video and images Pillow could not date.
-    taken = get_exif_date_exiftool(path)
+    # 2. exiftool, for videos and whatever Pillow could not date.
+    taken, is_utc = _exiftool_date(path)
+    if taken is not None and is_utc:
+        named, has_time = _date_in_name(path)
+        if named is not None and has_time and abs(named - taken) <= _SAME_CLIP_WINDOW:
+            return DateResult(taken=named, source="filename")
+        taken = _utc_to_local(taken)
     if taken is not None:
         return DateResult(taken=taken, source="exiftool")
 
-    # 3. XMP sidecar (same basename), between exiftool and filesystem fallbacks.
+    # 3. XMP sidecar (same basename).
     taken = get_xmp_sidecar_date(path)
     if taken is not None:
         return DateResult(taken=taken, source="xmp")
 
-    # 4. Filesystem timestamp.
+    # 4. Timestamp in the file name.
+    taken = get_filename_date(path)
+    if taken is not None:
+        return DateResult(taken=taken, source="filename")
+
+    # 5. Filesystem timestamp.
     taken = _filesystem_date(path)
     if taken is not None:
         return DateResult(taken=taken, source="filesystem")
 
-    # 5. Absolute last resort.
+    # 6. Absolute last resort.
     logger.warning("No date available for %s; using current time", path)
     return DateResult(taken=datetime.now(), source="now")

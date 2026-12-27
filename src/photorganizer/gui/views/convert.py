@@ -113,8 +113,12 @@ class ConvertView:
         quality_row.addWidget(self.quality_value)
         options_layout.addLayout(quality_row)
 
-        self.skip_existing_check = QCheckBox("Skip files that already exist")
-        options_layout.addWidget(self.skip_existing_check)
+        self.overwrite_check = QCheckBox("Replace JPGs that already exist")
+        self.overwrite_check.setToolTip(
+            "Off: a RAW that already has a JPG is skipped. On: the old JPG goes to the trash of "
+            "the destination folder."
+        )
+        options_layout.addWidget(self.overwrite_check)
         root.addWidget(options_box)
 
         # --- Action buttons --------------------------------------------------------------
@@ -178,7 +182,7 @@ class ConvertView:
 
         dest_path = Path(dest)
         quality = self.quality_slider.value()
-        skip_existing = self.skip_existing_check.isChecked()
+        overwrite = self.overwrite_check.isChecked()
 
         # Remember the chosen paths and quality for next time.
         self._store.update(
@@ -197,8 +201,9 @@ class ConvertView:
                 source_path,
                 dest_path,
                 quality=quality,
-                skip_existing=skip_existing,
+                overwrite=overwrite,
                 reporter=rep,
+                is_cancelled=cancel,
             )
 
         self._start_worker(job, self._on_convert_done)
@@ -228,10 +233,13 @@ class ConvertView:
         worker = Worker(job, reporter)
         self._worker = worker
 
-        worker.finished.connect(on_done)
-        worker.failed.connect(self._on_failed)
-        reporter.started.connect(self._on_started)
-        reporter.progress.connect(self._on_progress)
+        worker.deliver_to(
+            self.widget,
+            on_done,
+            self._on_failed,
+            on_started=self._on_started,
+            on_progress=self._on_progress,
+        )
 
         self._set_running(True)
         worker.start()
@@ -249,9 +257,10 @@ class ConvertView:
         self._finish_worker()
 
     def _finish_worker(self) -> None:
-        if self._worker is not None:
-            self._worker.wait(2000)
+        if self._worker is not None and self._worker.is_cancelled():
+            self._shell.set_status("Cancelled")
         self._worker = None
+        self._shell.clear_progress()
         self._set_running(False)
         self.signals.job_finished.emit()
 

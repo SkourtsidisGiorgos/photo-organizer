@@ -254,7 +254,9 @@ def test_photo_tree_convert_creates_jpgs_from_raw(
 
     monkeypatch.setattr(convert.imageio, "imsave", _imsave)
     monkeypatch.setattr(
-        convert, "resolve_taken_date", lambda _p: SimpleNamespace(taken=datetime(2023, 1, 10))
+        convert,
+        "resolve_taken_date",
+        lambda _p: SimpleNamespace(taken=datetime(2023, 1, 10), source="exif"),
     )
 
     # Add a fake RAW file
@@ -269,7 +271,7 @@ def test_photo_tree_convert_creates_jpgs_from_raw(
 def test_photo_tree_convert_skip_existing(
     photo_tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Convert with skip_existing=True doesn't reconvert existing JPGs."""
+    """Convert with overwrite=False doesn't reconvert existing JPGs."""
     from types import SimpleNamespace
 
     import numpy as np
@@ -294,9 +296,11 @@ def test_photo_tree_convert_skip_existing(
 
     monkeypatch.setattr(convert.rawpy, "imread", lambda _p: _FakeRaw())
     monkeypatch.setattr(convert.imageio, "imsave", lambda p, *_a, **_k: None)
-    monkeypatch.setattr(convert, "resolve_taken_date", lambda _p: SimpleNamespace(taken=None))
+    monkeypatch.setattr(
+        convert, "resolve_taken_date", lambda _p: SimpleNamespace(taken=None, source="exif")
+    )
 
-    result = convert_raw_to_jpg(src, dst, skip_existing=True)
+    result = convert_raw_to_jpg(src, dst, overwrite=False)
 
     assert result.skipped == 1
     assert result.processed == 0
@@ -384,7 +388,9 @@ def test_convert_continues_on_corrupt_raw(
     monkeypatch.setattr(convert.rawpy, "imread", _imread)
     monkeypatch.setattr(convert.imageio, "imsave", lambda p, *_a, **_k: Path(p).write_bytes(b"j"))
     monkeypatch.setattr(
-        convert, "resolve_taken_date", lambda _p: SimpleNamespace(taken=datetime(2023, 1, 10))
+        convert,
+        "resolve_taken_date",
+        lambda _p: SimpleNamespace(taken=datetime(2023, 1, 10), source="exif"),
     )
 
     result = convert_raw_to_jpg(src, dst)

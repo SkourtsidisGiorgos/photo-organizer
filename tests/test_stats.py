@@ -26,9 +26,7 @@ def seeded_library(make_jpeg: callable, tmp_path: Path) -> Path:
     """
     lib = tmp_path
     make_jpeg(lib / "2020" / "05" / "correct.jpg", dt=datetime(2020, 5, 1), color=(10, 10, 10))
-    make_jpeg(
-        lib / "2020" / "05" / "misplaced.jpg", dt=datetime(2019, 3, 1), color=(20, 20, 20)
-    )
+    make_jpeg(lib / "2020" / "05" / "misplaced.jpg", dt=datetime(2019, 3, 1), color=(20, 20, 20))
     make_jpeg(lib / "2020" / "05" / "noexif.jpg", dt=None, color=(30, 30, 30))
 
     dup_a = lib / "2020" / "05" / "dup_a.jpg"

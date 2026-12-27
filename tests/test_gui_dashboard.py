@@ -62,9 +62,7 @@ def test_bar_helper_scales_proportionally() -> None:
     assert _bar(1, 10) != ""  # even a small nonzero count draws at least one block
 
 
-def test_refresh_with_no_index_uses_live_scan(
-    qtbot, make_jpeg: callable, tmp_path: Path
-) -> None:
+def test_refresh_with_no_index_uses_live_scan(qtbot, make_jpeg: callable, tmp_path: Path) -> None:
     lib = tmp_path / "lib"
     _jpeg(make_jpeg, lib / "2021" / "07" / "a.jpg", dt=datetime(2021, 7, 9))
 

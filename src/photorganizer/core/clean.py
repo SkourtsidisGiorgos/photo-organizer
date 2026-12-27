@@ -7,23 +7,27 @@ reporting via :mod:`photorganizer.events`.
 - Blur: Laplacian-variance sharpness (``blur_detector.py``); score below ``threshold`` is
   blurry. Lower threshold = more aggressive.
 - Small images: largest side below ``max_dimension`` (``small_image_cleaner.py``).
-- DNG+JPG pairs: a JPG shadowed by a same-base RAW/DNG is redundant (``dng_jpg_cleaner.py``);
-  the JPG is removed, the RAW kept.
+- DNG+JPG pairs: the JPG a camera saves alongside its DNG is redundant (``dng_jpg_cleaner.py``);
+  the JPG is removed, the RAW kept. Camera counters wrap around and reset, so the same file name
+  means nothing by itself: a pair must be in the same folder and taken at the same moment.
 """
 
 from __future__ import annotations
 
 import logging
-import re
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 
 import cv2
 from PIL import Image
 
 from photorganizer.core import trash
+from photorganizer.core.dates import resolve_taken_date
+from photorganizer.core.index import CancellableToken, _null_token, digest_lookup
+from photorganizer.core.scan import is_apple_double, walk_files
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
 from photorganizer.models import OperationResult
 
@@ -37,8 +41,8 @@ _RAW_PAIR_FORMATS = {".dng"}
 DEFAULT_BLUR_THRESHOLD = 100.0
 DEFAULT_MAX_DIMENSION = 400
 
-# Strips a trailing duplicate suffix off IMG_<digits>_<digits> base names (ported).
-_IMG_BASE_PATTERN = re.compile(r"^(IMG_\d+_\d+)(?:_\d+)?$")
+# A RAW and its JPG carry the same capture time; allow for one being written a moment later.
+_SAME_SHOT_WINDOW = timedelta(seconds=5)
 
 
 @dataclass(slots=True)
@@ -101,7 +105,13 @@ def _apply_deletions(
             result.processed += 1
             reporter.on_file(path, size)
     elif paths_and_sizes:
-        manifest = trash.trash(root, kind, [path for path, _ in paths_and_sizes], reporter=reporter)
+        manifest = trash.trash(
+            root,
+            kind,
+            [path for path, _ in paths_and_sizes],
+            index_lookup=digest_lookup(root),
+            reporter=reporter,
+        )
         trashed = {tf.original_path for tf in manifest.files if tf.status == "trashed"}
         for path, size in paths_and_sizes:
             if path in trashed:
@@ -127,15 +137,28 @@ def _apply_deletions(
 
 def _iter_files(directory: Path, suffixes: set[str]) -> list[Path]:
     out: list[Path] = []
-    for path in directory.rglob("*"):
-        if path.is_relative_to(directory / ".photorganizer"):
+    for path in walk_files(directory):
+        if path.suffix.lower() not in suffixes:
             continue
         try:
-            if path.is_file() and path.suffix.lower() in suffixes:
+            if path.is_file() and not is_apple_double(path, path.stat().st_size):
                 out.append(path)
         except OSError as exc:
             logger.warning("Skipping unreadable file %s: %s", path, exc)
     return out
+
+
+def _each(
+    paths: list[Path], reporter: ProgressReporter, is_cancelled: CancellableToken | None
+) -> Iterator[Path]:
+    """Yield ``paths`` one by one, reporting progress and stopping early when cancelled."""
+    token = is_cancelled if is_cancelled is not None else _null_token
+    reporter.on_start(total_files=len(paths), total_bytes=0)
+    for path in paths:
+        if token.is_cancelled():
+            return
+        yield path
+        reporter.on_file(path, 0)
 
 
 def _safe_size(path: Path) -> int:
@@ -164,11 +187,15 @@ def get_blur_score(image_path: Path) -> float:
 
 
 def find_blurry_images(
-    directory: Path, *, threshold: float = DEFAULT_BLUR_THRESHOLD
+    directory: Path,
+    *,
+    threshold: float = DEFAULT_BLUR_THRESHOLD,
+    reporter: ProgressReporter = NULL_REPORTER,
+    is_cancelled: CancellableToken | None = None,
 ) -> list[BlurCandidate]:
     """Find images whose sharpness score is below ``threshold`` (blurriest first)."""
     candidates: list[BlurCandidate] = []
-    for path in _iter_files(directory, _BLUR_FORMATS):
+    for path in _each(_iter_files(directory, _BLUR_FORMATS), reporter, is_cancelled):
         score = get_blur_score(path)
         if score == float("inf"):
             continue
@@ -183,9 +210,12 @@ def clean_blurry_images(
     *,
     threshold: float = DEFAULT_BLUR_THRESHOLD,
     delete: bool = False,
+    candidates: Sequence[BlurCandidate] | None = None,
     reporter: ProgressReporter = NULL_REPORTER,
 ) -> OperationResult:
-    candidates = find_blurry_images(directory, threshold=threshold)
+    """Remove blurry images. Pass ``candidates`` to act on exactly the ones already reviewed."""
+    if candidates is None:
+        candidates = find_blurry_images(directory, threshold=threshold)
     return _apply_deletions(
         directory,
         "clean-blur",
@@ -210,11 +240,15 @@ def get_image_dimensions(file_path: Path) -> tuple[int, int]:
 
 
 def find_small_images(
-    directory: Path, *, max_dimension: int = DEFAULT_MAX_DIMENSION
+    directory: Path,
+    *,
+    max_dimension: int = DEFAULT_MAX_DIMENSION,
+    reporter: ProgressReporter = NULL_REPORTER,
+    is_cancelled: CancellableToken | None = None,
 ) -> list[SmallCandidate]:
     """Find images whose largest side is ``<= max_dimension``."""
     candidates: list[SmallCandidate] = []
-    for path in _iter_files(directory, _SMALL_FORMATS):
+    for path in _each(_iter_files(directory, _SMALL_FORMATS), reporter, is_cancelled):
         width, height = get_image_dimensions(path)
         if (width, height) == (0, 0):
             continue
@@ -230,9 +264,12 @@ def clean_small_images(
     *,
     max_dimension: int = DEFAULT_MAX_DIMENSION,
     delete: bool = False,
+    candidates: Sequence[SmallCandidate] | None = None,
     reporter: ProgressReporter = NULL_REPORTER,
 ) -> OperationResult:
-    candidates = find_small_images(directory, max_dimension=max_dimension)
+    """Remove small images. Pass ``candidates`` to act on exactly the ones already reviewed."""
+    if candidates is None:
+        candidates = find_small_images(directory, max_dimension=max_dimension)
     return _apply_deletions(
         directory,
         "clean-small",
@@ -246,28 +283,42 @@ def clean_small_images(
 # --- DNG + JPG pairs -----------------------------------------------------------------
 
 
-def _pair_base_name(filename: str) -> str:
-    """Base name for pairing: drop the extension and any ``_N`` duplicate suffix."""
-    base = filename.rsplit(".", 1)[0]
-    match = _IMG_BASE_PATTERN.match(base)
-    return match.group(1) if match else base
+def _same_shot(jpg: Path, raw: Path) -> bool:
+    """Whether two same-named files are the same photo, as far as their dates can tell.
+
+    Only a *contradiction* between two real capture dates rules a pair out; file timestamps
+    say when something was copied, not when it was taken.
+    """
+    dates = [resolve_taken_date(path) for path in (jpg, raw)]
+    if any(date.source in ("filesystem", "now") for date in dates):
+        return True
+    return abs(dates[0].taken - dates[1].taken) <= _SAME_SHOT_WINDOW
 
 
-def find_dng_jpg_pairs(directory: Path) -> list[PairCandidate]:
-    """Find JPGs shadowed by a same-base RAW/DNG sibling (the JPG is redundant)."""
-    by_base: dict[str, list[Path]] = defaultdict(list)
+def find_dng_jpg_pairs(
+    directory: Path,
+    *,
+    reporter: ProgressReporter = NULL_REPORTER,
+    is_cancelled: CancellableToken | None = None,
+) -> list[PairCandidate]:
+    """Find JPGs that duplicate a DNG of the same name in the same folder."""
+    by_name: dict[tuple[Path, str], list[Path]] = defaultdict(list)
     for path in _iter_files(directory, _JPG_FORMATS | _RAW_PAIR_FORMATS):
-        by_base[_pair_base_name(path.name)].append(path)
+        by_name[path.parent, path.stem].append(path)
+
+    raw_of: dict[Path, Path] = {}
+    for files in by_name.values():
+        raws = [f for f in files if f.suffix.lower() in _RAW_PAIR_FORMATS and _safe_size(f) > 0]
+        if raws:
+            raw_of.update({f: raws[0] for f in files if f.suffix.lower() in _JPG_FORMATS})
 
     pairs: list[PairCandidate] = []
-    for files in by_base.values():
-        raws = [f for f in files if f.suffix.lower() in _RAW_PAIR_FORMATS]
-        jpgs = [f for f in files if f.suffix.lower() in _JPG_FORMATS]
-        if not raws or not jpgs:
-            continue
-        raw = raws[0]  # keep the RAW; every shadowed JPG of this base is redundant
-        for jpg in jpgs:
+    for jpg in _each(list(raw_of), reporter, is_cancelled):
+        raw = raw_of[jpg]
+        if _same_shot(jpg, raw):
             pairs.append(PairCandidate(jpg=jpg, raw=raw, size=_safe_size(jpg)))
+        else:
+            logger.info("Keeping %s: taken at a different time than %s", jpg, raw.name)
     return pairs
 
 
@@ -275,9 +326,24 @@ def clean_dng_jpg_pairs(
     directory: Path,
     *,
     delete: bool = False,
+    candidates: Sequence[PairCandidate] | None = None,
     reporter: ProgressReporter = NULL_REPORTER,
 ) -> OperationResult:
-    pairs = find_dng_jpg_pairs(directory)
+    """Remove JPGs that have a RAW. Pass ``candidates`` to act on exactly the reviewed ones.
+
+    A reviewed JPG whose RAW is gone by now is the only copy left, so it stays.
+    """
+    if candidates is None:
+        pairs = find_dng_jpg_pairs(directory)
+    else:
+        pairs = [p for p in candidates if _safe_size(p.raw) > 0]
+        if len(pairs) < len(candidates):
+            log_and_report(
+                logger,
+                reporter,
+                logging.WARNING,
+                f"Keeping {len(candidates) - len(pairs)} JPG(s): the RAW is no longer there",
+            )
     return _apply_deletions(
         directory,
         "clean-pairs",

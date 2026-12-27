@@ -341,3 +341,130 @@ def test_clean_iter_files_excludes_photorganizer_dir(tmp_path: Path) -> None:
     found = clean._iter_files(tmp_path, {".jpg"})
 
     assert found == [real]
+
+
+# --- Portability and crash recovery --------------------------------------------------------
+
+
+def _remount(tmp_path: Path) -> tuple[Path, Path]:
+    """A library with one trashed photo, whose drive comes back under another path."""
+    old = tmp_path / "TOSHIBA EXT"
+    _write(old / "2024" / "a.jpg", b"AAAA")
+    trash.trash(old, "clean-blur", [old / "2024" / "a.jpg"])
+    new = tmp_path / "TOSHIBA EXT1"
+    old.rename(new)
+    return old, new
+
+
+def test_undo_works_after_the_drive_is_mounted_elsewhere(tmp_path: Path) -> None:
+    _old, new = _remount(tmp_path)
+    assert trash.undo(new).restored == 1
+    assert (new / "2024" / "a.jpg").read_bytes() == b"AAAA"
+
+
+def test_v1_manifest_with_absolute_paths_is_rebased(tmp_path: Path) -> None:
+    old, new = _remount(tmp_path)
+    [op] = trash.list_operations(new)
+    manifest_path = new / ".photorganizer" / "trash" / op.operation_id / "manifest.json"
+    data = json.loads(manifest_path.read_text())
+    data["schema_version"] = 1
+    op_dir = f"{old}/.photorganizer/trash/{op.operation_id}"
+    data["files"][0]["original_path"] = f"{old}/2024/a.jpg"
+    data["files"][0]["trash_path"] = f"{op_dir}/2024/a.jpg"
+    # An older version gave up on this file for good when undo ran at the wrong mount point.
+    data["files"][0]["status"] = "failed"
+    manifest_path.write_text(json.dumps(data))
+
+    assert trash.undo(new, op.operation_id).restored == 1
+    assert (new / "2024" / "a.jpg").read_bytes() == b"AAAA"
+    assert not old.exists()
+
+
+def test_failed_undo_can_be_retried(tmp_path: Path) -> None:
+    a = _write(tmp_path / "a.jpg", b"AAAA")
+    manifest = trash.trash(tmp_path, "dedupe", [a])
+    trashed = manifest.files[0].trash_path
+    assert trashed is not None
+    hidden = trashed.rename(tmp_path / "elsewhere")
+    assert trash.undo(tmp_path, manifest.operation_id).failed == 1
+
+    hidden.rename(trashed)
+    assert trash.undo(tmp_path, manifest.operation_id).restored == 1
+    assert a.read_bytes() == b"AAAA"
+
+
+def test_crash_between_move_and_manifest_write_is_recovered(tmp_path: Path) -> None:
+    a, b = _write(tmp_path / "a.jpg", b"AAAA"), _write(tmp_path / "b.jpg", b"BBBB")
+    manifest = trash.begin(tmp_path, "dedupe", [a, b])
+    target = manifest.files[0].trash_path
+    assert target is not None
+    a.rename(target)  # the process died here; the manifest still says "pending"
+
+    report = trash.undo(tmp_path, manifest.operation_id)
+    assert report.restored == 1
+    assert a.read_bytes() == b"AAAA"
+    assert b.read_bytes() == b"BBBB"
+
+
+def test_crash_during_undo_is_recovered(tmp_path: Path) -> None:
+    a = _write(tmp_path / "a.jpg", b"AAAA")
+    manifest = trash.trash(tmp_path, "dedupe", [a])
+    trashed = manifest.files[0].trash_path
+    assert trashed is not None
+    trashed.rename(a)  # restored, but the manifest still says "trashed"
+
+    report = trash.undo(tmp_path, manifest.operation_id)
+    assert (report.already_restored, report.failed) == (1, 0)
+
+
+def test_manifest_is_not_rewritten_for_every_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = [_write(tmp_path / f"{i}.jpg", str(i).encode()) for i in range(50)]
+    writes = 0
+    real = trash._write_manifest
+
+    def counting(manifest: trash.TrashManifest) -> None:
+        nonlocal writes
+        writes += 1
+        real(manifest)
+
+    monkeypatch.setattr(trash, "_write_manifest", counting)
+    manifest = trash.trash(tmp_path, "dedupe", files)
+    assert all(f.status == "trashed" for f in manifest.files)
+    assert writes <= 3
+
+
+def test_session_collects_files_into_one_operation(tmp_path: Path) -> None:
+    a, b = _write(tmp_path / "a.jpg", b"AAAA"), _write(tmp_path / "b.jpg", b"BBBB")
+    with trash.TrashSession(tmp_path, "sync-overwrite") as session:
+        assert session.operation_id is None
+        assert trash.list_operations(tmp_path) == []  # nothing on disk until it is needed
+        session.send(a)
+        session.send(b, checksum="beef")
+    [op] = trash.list_operations(tmp_path)
+    assert (op.file_count, op.finalized) == (2, True)
+    assert trash.undo(tmp_path).restored == 2
+
+
+def test_session_survives_a_crash_before_it_is_finalized(tmp_path: Path) -> None:
+    a = _write(tmp_path / "a.jpg", b"AAAA")
+    session = trash.TrashSession(tmp_path, "sync-overwrite")
+    session.send(a)  # never closed
+    assert not a.exists()
+
+    assert trash.undo(tmp_path).restored == 1
+    assert a.read_bytes() == b"AAAA"
+
+
+def test_deleted_files_ignores_superseded_and_restored_ones(tmp_path: Path) -> None:
+    names = ("cleaned", "deduped", "replaced", "restored", "unknown")
+    paths = {n: _write(tmp_path / f"{n}.jpg", n.encode()) for n in names}
+    trash.trash(tmp_path, "clean-blur", [paths["cleaned"]], index_lookup=lambda _p: "c1")
+    trash.trash(tmp_path, "dedupe", [paths["deduped"]], index_lookup=lambda _p: "c2")
+    trash.trash(tmp_path, "sync-overwrite", [paths["replaced"]], index_lookup=lambda _p: "c3")
+    undone = trash.trash(tmp_path, "clean-blur", [paths["restored"]], index_lookup=lambda _p: "c4")
+    trash.undo(tmp_path, undone.operation_id)
+    trash.trash(tmp_path, "clean-blur", [paths["unknown"]])
+
+    assert trash.deleted_files(tmp_path) == {("cleaned.jpg", "c1"), ("deduped.jpg", "c2")}

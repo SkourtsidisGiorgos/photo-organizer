@@ -11,28 +11,37 @@ Each call to :func:`trash` is one *operation*, identified by ``<timestamp>_<kind
 ``2026-07-08T21-14-03_dedupe``), stored at ``<root>/.photorganizer/trash/<operation-id>/``
 with the files' original relative structure preserved underneath so restores are
 unambiguous. A ``manifest.json`` is written as *intent* — every entry ``"pending"`` —
-before any file moves (:func:`begin`), then re-persisted after each file as it lands
-(:func:`commit`), so the manifest on disk is always an accurate record of what has
-actually happened: a crash leaves pending entries untouched at their original path and
-trashed entries safely in the trash, never a state where a file is neither. Checksums are
-recorded only when the caller already knows one (typically from the content index) —
-:func:`trash` never hashes a file just to delete it.
+before any file moves (:func:`begin`), and rewritten once with the outcome when the batch ends
+(:func:`commit`). If the process dies in between, :func:`_load_manifest` works out what really
+happened from where each file is now, so a crash never leaves a file unaccounted for.
+
+Paths in the manifest are stored **relative** to the library root and the operation folder.
+External drives come back under a different mount point all the time; an undo must keep working
+when they do.
+
+Checksums are recorded only when the caller already knows one (typically from the content
+index) — :func:`trash` never hashes a file just to delete it.
 
 Moves are a same-filesystem rename by default; crossing filesystems (e.g. trash on another
 drive) falls back to copy + fsync + verify-by-hash + delete-original, so a disk-full or
 crashed cross-filesystem move never touches the original until the copy is confirmed
 byte-identical.
 
+Operations that *replace* files one at a time (sync overwriting an old version, organize with
+the "replace" policy) use a :class:`TrashSession`, which adds files to a single operation as it
+goes.
+
 Undo
 ----
 :func:`undo` restores a whole operation, idempotently — already-restored entries are
 skipped, so re-running after a crash or calling it twice is safe. If the original path is
 occupied by a newer file, the restore lands alongside it with a `` (restored)`` suffix
-rather than overwriting.
+rather than overwriting. A file that can't be restored now stays eligible for a later attempt.
 
 :func:`purge` permanently deletes operations older than a retention window; it is never
 called automatically without a caller-supplied ``older_than`` — the frontends gate it on a
-user-configured retention setting.
+user-configured retention setting. A one-line record of each purged file survives in
+``deleted.jsonl`` so sync still knows the deletion was deliberate (:func:`deleted_files`).
 """
 
 from __future__ import annotations
@@ -54,10 +63,16 @@ from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_VERSION: Final = 1
+#: v1 stored absolute paths; v2 stores them relative (see the module docstring). v1 manifests
+#: are still read, and rebased onto wherever the library is mounted now.
+_SCHEMA_VERSION: Final = 2
 _PHOTORGANIZER_DIR: Final = ".photorganizer"
 _TRASH_DIR: Final = "trash"
 _MANIFEST_NAME: Final = "manifest.json"
+#: Entries a :class:`TrashSession` added since the manifest was last written, one per line.
+_JOURNAL_NAME: Final = "added.jsonl"
+#: Per-library record of files whose trash operation has been purged.
+_DELETED_LOG: Final = "deleted.jsonl"
 _TMP_SUFFIX: Final = ".trash-tmp"
 _HASH_CHUNK: Final = 1 << 20
 
@@ -91,30 +106,62 @@ class TrashedFile:
     restored_path: Path | None = None
     error: str | None = None
 
-    def to_json(self) -> dict[str, object]:
+    def to_json(self, root: Path, operation_dir: Path) -> dict[str, object]:
         return {
-            "original_path": str(self.original_path),
-            "trash_path": str(self.trash_path) if self.trash_path is not None else None,
+            "original_path": _portable(self.original_path, root),
+            "trash_path": _portable(self.trash_path, operation_dir),
             "size": self.size,
             "checksum": self.checksum,
             "status": self.status,
-            "restored_path": str(self.restored_path) if self.restored_path is not None else None,
+            "restored_path": _portable(self.restored_path, root),
             "error": self.error,
         }
 
     @staticmethod
-    def from_json(data: dict[str, object]) -> TrashedFile:
-        trash_path = data.get("trash_path")
-        restored_path = data.get("restored_path")
+    def from_json(data: dict[str, object], root: Path, operation_dir: Path) -> TrashedFile:
+        original = str(data["original_path"])
+        trashed = data.get("trash_path")
+        restored = data.get("restored_path")
+        if trashed and Path(str(trashed)).is_absolute():  # schema v1
+            old_root, inside = _split_v1_trash_path(str(trashed), operation_dir.name)
+            if old_root is not None:
+                trashed = inside
+                original = _strip_prefix(original, old_root)
+                restored = _strip_prefix(str(restored), old_root) if restored else None
+        # Joining an absolute path onto a base yields the absolute path unchanged, which is
+        # what files that never belonged to the library need.
         return TrashedFile(
-            original_path=Path(str(data["original_path"])),
-            trash_path=Path(str(trash_path)) if trash_path else None,
+            original_path=root / original,
+            trash_path=operation_dir / str(trashed) if trashed else None,
             size=int(data.get("size", 0)),  # type: ignore[call-overload]
             checksum=data.get("checksum"),  # type: ignore[arg-type]
             status=data.get("status", "pending"),  # type: ignore[arg-type]
-            restored_path=Path(str(restored_path)) if restored_path else None,
+            restored_path=root / str(restored) if restored else None,
             error=data.get("error"),  # type: ignore[arg-type]
         )
+
+
+def _portable(path: Path | None, base: Path) -> str | None:
+    """``path`` relative to ``base`` with ``/`` separators, or absolute if it isn't below it."""
+    if path is None:
+        return None
+    try:
+        return path.relative_to(base).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _split_v1_trash_path(path: str, operation_id: str) -> tuple[str | None, str]:
+    """Split an absolute v1 trash path into ``(library root at the time, path inside op)``."""
+    marker = f"/{_PHOTORGANIZER_DIR}/{_TRASH_DIR}/{operation_id}/"
+    old_root, found, inside = path.replace("\\", "/").partition(marker)
+    return (old_root, inside) if found else (None, path)
+
+
+def _strip_prefix(path: str, old_root: str) -> str:
+    normalized = path.replace("\\", "/")
+    prefix = f"{old_root}/"
+    return normalized[len(prefix) :] if normalized.startswith(prefix) else path
 
 
 @dataclass(slots=True)
@@ -150,25 +197,25 @@ class TrashManifest:
             "backend": self.backend,
             "created_at": self.created_at.isoformat(),
             "finalized": self.finalized,
-            "files": [f.to_json() for f in self.files],
+            "files": [f.to_json(self.root, self.operation_dir) for f in self.files],
         }
 
     @staticmethod
     def from_json(root: Path, data: dict[str, object]) -> TrashManifest:
         files_data = data.get("files", [])
         assert isinstance(files_data, list)
-        return TrashManifest(
+        manifest = TrashManifest(
             operation_id=str(data["operation_id"]),
             kind=str(data["kind"]),
             root=root,
             backend=data.get("backend", "managed"),  # type: ignore[arg-type]
             created_at=datetime.fromisoformat(str(data["created_at"])),
-            files=[TrashedFile.from_json(f) for f in files_data],
             finalized=bool(data.get("finalized", False)),
-            schema_version=int(
-                data.get("schema_version", _SCHEMA_VERSION)  # type: ignore[call-overload]
-            ),
         )
+        manifest.files = [
+            TrashedFile.from_json(f, root, manifest.operation_dir) for f in files_data
+        ]
+        return manifest
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,22 +402,82 @@ def _resolve_collision(target: Path) -> Path:
 
 
 def _write_manifest(manifest: TrashManifest) -> None:
-    """Atomically (write-tmp, then replace) persist the manifest — never a partial write."""
+    """Atomically (write-tmp, fsync, then replace) persist the manifest."""
     manifest.operation_dir.mkdir(parents=True, exist_ok=True)
     tmp = manifest.manifest_path.with_name(_MANIFEST_NAME + _TMP_SUFFIX)
-    tmp.write_text(json.dumps(manifest.to_json(), indent=2), encoding="utf-8")
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(manifest.to_json(), fh, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
     tmp.replace(manifest.manifest_path)
+    # Everything the journal held is now in the manifest itself.
+    (manifest.operation_dir / _JOURNAL_NAME).unlink(missing_ok=True)
+
+
+def _append_line(path: Path, record: dict[str, object]) -> None:
+    """Append one JSON line durably (used for records that must survive a crash)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _read_lines(path: Path) -> list[dict[str, object]]:
+    """Read a JSON-lines file, tolerating a torn last line from a crash."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    records: list[dict[str, object]] = []
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            logger.warning("Ignoring unreadable line in %s", path)
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def _read_manifest(root: Path, operation_dir: Path) -> TrashManifest:
+    """The manifest as recorded on disk, including entries still in the session journal."""
+    data = json.loads((operation_dir / _MANIFEST_NAME).read_text(encoding="utf-8"))
+    manifest = TrashManifest.from_json(root, data)
+    for record in _read_lines(operation_dir / _JOURNAL_NAME):
+        manifest.files.append(TrashedFile.from_json(record, root, operation_dir))
+    return manifest
 
 
 def _load_manifest(root: Path, operation_id: str) -> TrashManifest:
-    manifest_path = root / _PHOTORGANIZER_DIR / _TRASH_DIR / operation_id / _MANIFEST_NAME
+    """Load an operation and correct each status against where the file actually is.
+
+    Statuses are persisted once per batch, so after a crash the record can lag behind the
+    disk. A file sitting in the trash with nothing at its original path *is* trashed, whatever
+    was last written — including files an older version wrongly gave up on ("trash file
+    missing") because the drive was mounted somewhere else at the time.
+    """
+    operation_dir = root / _PHOTORGANIZER_DIR / _TRASH_DIR / operation_id
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = _read_manifest(root, operation_dir)
     except FileNotFoundError as exc:
         raise TrashOperationNotFoundError(
             f"No trash operation {operation_id!r} under {root}"
         ) from exc
-    return TrashManifest.from_json(root, data)
+
+    for entry in manifest.files:
+        if entry.trash_path is None:
+            continue
+        in_trash = entry.trash_path.exists()
+        if entry.status in ("pending", "failed") and in_trash:
+            if not entry.original_path.exists():
+                entry.status, entry.error = "trashed", None
+        elif entry.status == "trashed" and not in_trash:
+            with contextlib.suppress(OSError):
+                if entry.original_path.stat().st_size == entry.size:
+                    entry.status = "restored"  # undo was interrupted after this file
+    return manifest
 
 
 # --- Public API: trash -----------------------------------------------------------------
@@ -418,37 +525,48 @@ def begin(
 def commit(manifest: TrashManifest, *, reporter: ProgressReporter = NULL_REPORTER) -> TrashManifest:
     """Move every ``"pending"`` file in ``manifest`` into the trash.
 
-    Re-persists the manifest after *each* file, so the file on disk is always an accurate
-    record of what has actually moved — safe to interrupt and safe to call again
-    (:func:`resume`): already-settled entries (``"trashed"``, ``"failed"``, ``"restored"``)
-    are skipped.
+    The manifest is written once at the end (or on the way out if interrupted), not after
+    every file: rewriting it each time made large batches quadratic. That is safe because the
+    intent is already on disk and :func:`_load_manifest` reconciles it with reality. Safe to
+    call again (:func:`resume`): already-settled entries are skipped.
     """
     backend = _get_backend(manifest.backend)
-    for entry in manifest.files:
-        if entry.status != "pending":
-            continue
-        try:
-            if not entry.original_path.exists():
-                raise FileNotFoundError(entry.original_path)
-            relative = (
-                entry.trash_path.relative_to(manifest.operation_dir).as_posix()
-                if entry.trash_path is not None
-                else entry.original_path.name
-            )
-            actual = backend.send(entry.original_path, manifest.operation_dir, relative)
-            entry.trash_path = actual
-            entry.status = "trashed"
-            reporter.on_file(entry.original_path, entry.size)
-        except OSError as exc:
-            entry.status = "failed"
-            entry.error = str(exc)
-            log_and_report(
-                logger, reporter, logging.WARNING, f"Failed to trash {entry.original_path}: {exc}"
-            )
+    try:
+        for entry in manifest.files:
+            if entry.status != "pending":
+                continue
+            try:
+                _send_entry(manifest, entry, backend)
+                reporter.on_file(entry.original_path, entry.size)
+            except OSError as exc:
+                log_and_report(
+                    logger,
+                    reporter,
+                    logging.WARNING,
+                    f"Failed to trash {entry.original_path}: {exc}",
+                )
+        manifest.finalized = True
+    finally:
         _write_manifest(manifest)
-    manifest.finalized = True
-    _write_manifest(manifest)
     return manifest
+
+
+def _send_entry(manifest: TrashManifest, entry: TrashedFile, backend: TrashBackend) -> None:
+    """Move one entry's file into the trash, recording the outcome on the entry."""
+    try:
+        if not entry.original_path.exists():
+            raise FileNotFoundError(entry.original_path)
+        relative = (
+            entry.trash_path.relative_to(manifest.operation_dir).as_posix()
+            if entry.trash_path is not None
+            else entry.original_path.name
+        )
+        entry.trash_path = backend.send(entry.original_path, manifest.operation_dir, relative)
+        entry.status = "trashed"
+    except OSError as exc:
+        entry.status = "failed"
+        entry.error = str(exc)
+        raise
 
 
 def resume(
@@ -483,6 +601,53 @@ def trash(
     return commit(manifest, reporter=reporter)
 
 
+class TrashSession:
+    """One trash operation that files are added to as a longer job runs.
+
+    For work that replaces files one by one: each old version is moved here at the last
+    moment, just before its replacement takes its place, and all of them can be undone
+    together. Nothing is created on disk until the first :meth:`send`. Use as a context
+    manager so the manifest is finalized when the job ends, however it ends.
+    """
+
+    def __init__(self, root: Path, kind: str) -> None:
+        self._root = root
+        self._kind = kind
+        self._seen: set[str] = set()
+        self._backend = ManagedTrashBackend()
+        self.manifest: TrashManifest | None = None
+
+    @property
+    def operation_id(self) -> str | None:
+        """The operation's id, or ``None`` if nothing was sent."""
+        return self.manifest.operation_id if self.manifest is not None else None
+
+    def __enter__(self) -> TrashSession:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self.manifest is not None:
+            self.manifest.finalized = True
+            _write_manifest(self.manifest)
+
+    def send(self, path: Path, *, checksum: str | None = None) -> None:
+        """Move ``path`` into this operation. Raises ``OSError`` (file untouched) on failure."""
+        if self.manifest is None:
+            self.manifest = begin(self._root, self._kind, [])
+        entry = TrashedFile(
+            original_path=path,
+            trash_path=self.manifest.operation_dir / _relative_key(self._root, path, self._seen),
+            size=path.stat().st_size,
+            checksum=checksum,
+        )
+        _append_line(
+            self.manifest.operation_dir / _JOURNAL_NAME,
+            entry.to_json(self._root, self.manifest.operation_dir),
+        )
+        self.manifest.files.append(entry)
+        _send_entry(self.manifest, entry, self._backend)
+
+
 # --- Public API: list / undo / purge ----------------------------------------------------
 
 
@@ -497,11 +662,10 @@ def list_operations(root: Path) -> list[TrashOperationSummary]:
         if not manifest_path.is_file():
             continue
         try:
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            manifest = _read_manifest(root, op_dir)
+        except (OSError, ValueError, KeyError) as exc:
             logger.warning("Could not read trash manifest %s: %s", manifest_path, exc)
             continue
-        manifest = TrashManifest.from_json(root, data)
         summaries.append(
             TrashOperationSummary(
                 operation_id=manifest.operation_id,
@@ -541,51 +705,51 @@ def undo(
     backend = _get_backend(manifest.backend)
     report = UndoReport()
 
-    for entry in manifest.files:
-        if entry.status == "restored":
-            report.already_restored += 1
-            continue
-        if entry.status != "trashed":
-            continue
-        if entry.trash_path is None or not entry.trash_path.exists():
-            entry.status = "failed"
-            entry.error = "trash file missing"
-            report.failed += 1
-            report.failed_files.append(str(entry.original_path))
-            _write_manifest(manifest)
-            continue
-
-        target = _resolve_collision(entry.original_path)
-        try:
-            backend.restore(entry.trash_path, target)
-        except (OSError, TrashRestoreUnsupported) as exc:
-            entry.error = str(exc)
-            report.failed += 1
-            report.failed_files.append(str(entry.original_path))
-            log_and_report(
-                logger,
-                reporter,
-                logging.WARNING,
-                f"Restore failed for {entry.original_path}: {exc}",
-            )
-            _write_manifest(manifest)
-            continue
-
-        entry.status = "restored"
-        if target != entry.original_path:
-            entry.restored_path = target
-            report.renamed += 1
-            log_and_report(
-                logger,
-                reporter,
-                logging.WARNING,
-                f"{entry.original_path} was occupied — restored to {target}",
-            )
-        report.restored += 1
-        reporter.on_file(target, entry.size)
+    try:
+        for entry in manifest.files:
+            if entry.status == "restored":
+                report.already_restored += 1
+            elif entry.status == "trashed":
+                _restore_entry(entry, backend, report, reporter)
+    finally:
         _write_manifest(manifest)
-
     return report
+
+
+def _restore_entry(
+    entry: TrashedFile, backend: TrashBackend, report: UndoReport, reporter: ProgressReporter
+) -> None:
+    """Restore one trashed file. On failure the entry stays ``"trashed"`` so undo can retry."""
+    target = _resolve_collision(entry.original_path)
+    try:
+        if entry.trash_path is not None and not entry.trash_path.exists():
+            raise FileNotFoundError(f"not found in the trash: {entry.trash_path}")
+        # Only the OS backend tracks no path, and it refuses to restore regardless.
+        backend.restore(entry.trash_path or entry.original_path, target)
+    except (OSError, TrashRestoreUnsupported) as exc:
+        entry.error = str(exc)
+        report.failed += 1
+        report.failed_files.append(str(entry.original_path))
+        log_and_report(
+            logger,
+            reporter,
+            logging.WARNING,
+            f"Restore failed for {entry.original_path}: {exc}",
+        )
+        return
+
+    entry.status, entry.error = "restored", None
+    if target != entry.original_path:
+        entry.restored_path = target
+        report.renamed += 1
+        log_and_report(
+            logger,
+            reporter,
+            logging.WARNING,
+            f"{entry.original_path} was occupied — restored to {target}",
+        )
+    report.restored += 1
+    reporter.on_file(target, entry.size)
 
 
 def purge(
@@ -603,6 +767,8 @@ def purge(
             continue
         op_dir = root / _PHOTORGANIZER_DIR / _TRASH_DIR / summary.operation_id
         try:
+            if _is_deliberate_deletion(summary.kind):
+                _remember_deletions(root, _load_manifest(root, summary.operation_id))
             shutil.rmtree(op_dir)
         except OSError as exc:
             report.failed.append(summary.operation_id)
@@ -625,6 +791,44 @@ def purge(
     return report
 
 
+def _is_deliberate_deletion(kind: str) -> bool:
+    """Whether an operation means "the user wants this file gone".
+
+    Files a sync or a "replace" moved aside don't count: they were superseded, and sync must
+    remain free to put that content back.
+    """
+    return kind.startswith(("clean", "dedupe"))
+
+
+def _remember_deletions(root: Path, manifest: TrashManifest) -> None:
+    for entry in manifest.files:
+        if entry.status == "trashed" and entry.checksum is not None:
+            _append_line(
+                root / _PHOTORGANIZER_DIR / _DELETED_LOG,
+                {"path": _portable(entry.original_path, root), "checksum": entry.checksum},
+            )
+
+
+def deleted_files(root: Path) -> set[tuple[str, str]]:
+    """``(relative path, checksum)`` of every file deliberately deleted from this library.
+
+    Covers operations still in the trash and ones already purged; restored files drop out.
+    Files trashed without a known checksum are left out — sync then treats the other drive's
+    copy as something to bring back, which is the safe way to be wrong.
+    """
+    result = {
+        (str(record.get("path")), str(record.get("checksum")))
+        for record in _read_lines(root / _PHOTORGANIZER_DIR / _DELETED_LOG)
+    }
+    for summary in list_operations(root):
+        if not _is_deliberate_deletion(summary.kind):
+            continue
+        for entry in _load_manifest(root, summary.operation_id).files:
+            if entry.status == "trashed" and entry.checksum is not None:
+                result.add((str(_portable(entry.original_path, root)), entry.checksum))
+    return result
+
+
 def trash_size(root: Path) -> int:
     """Total bytes of trashed *content* currently held under ``root`` (manifests excluded)."""
     trash_dir = root / _PHOTORGANIZER_DIR / _TRASH_DIR
@@ -633,7 +837,7 @@ def trash_size(root: Path) -> int:
     total = 0
     for dirpath, _dirnames, filenames in os.walk(trash_dir):
         for name in filenames:
-            if name == _MANIFEST_NAME:
+            if name in (_MANIFEST_NAME, _JOURNAL_NAME):
                 continue
             with contextlib.suppress(OSError):
                 total += (Path(dirpath) / name).stat().st_size

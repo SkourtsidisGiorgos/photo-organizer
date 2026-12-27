@@ -17,6 +17,10 @@ import logging
 import sys
 from pathlib import Path
 
+import humanize
+
+from photorganizer.events import NULL_REPORTER, log_and_report
+
 logger = logging.getLogger(__name__)
 
 #: App name shown in the window title, taskbar, and OS app switcher.
@@ -407,7 +411,6 @@ class MainWindow:
             QHBoxLayout,
             QLabel,
             QListWidget,
-            QMainWindow,
             QProgressBar,
             QSplitter,
             QStackedWidget,
@@ -421,7 +424,9 @@ class MainWindow:
 
         from PySide6.QtGui import QIcon
 
-        self.window = QMainWindow()
+        from .window import AppWindow
+
+        self.window = AppWindow()
         self.window.setWindowTitle(APP_NAME)
         self.window.setWindowIcon(QIcon(str(ICON_PATH)))
         self.window.resize(1080, 720)
@@ -533,6 +538,10 @@ class MainWindow:
         self.progress.setValue(value)
         self.progress.setVisible(value < maximum)
 
+    def clear_progress(self) -> None:
+        """Hide the progress bar. A cancelled or failed job never reaches its maximum."""
+        self.progress.setVisible(False)
+
     def set_status(self, message: str) -> None:
         """Update the status-bar message text."""
         self.status_label.setText(message)
@@ -551,6 +560,11 @@ class MainWindow:
         layout.addWidget(title, 0, Qt.AlignmentFlag.AlignHCenter)
         layout.addWidget(subtitle, 0, Qt.AlignmentFlag.AlignHCenter)
         return view
+
+
+def _tell_user(message: str) -> None:
+    """Log a line that also shows in the log panel, which hides routine diagnostics."""
+    log_and_report(logger, NULL_REPORTER, logging.INFO, message)
 
 
 def _purge_trash_on_start(store: object) -> None:
@@ -576,13 +590,10 @@ def _purge_trash_on_start(store: object) -> None:
     retention_days = store.get_int(SettingsKey.TRASH_RETENTION_DAYS)
     report = trash.purge(root, older_than=timedelta(days=retention_days))
     if report.purged_operations:
-        logger.info(
-            "Startup trash purge: removed %d operation(s) older than %d day(s) under %s, "
-            "freed %d bytes.",
-            report.purged_operations,
-            retention_days,
-            root,
-            report.freed_bytes,
+        _tell_user(
+            f"Emptied {report.purged_operations} trash operation(s) older than "
+            f"{retention_days} day(s) under {root}, freeing "
+            f"{humanize.naturalsize(report.freed_bytes)}."
         )
 
 
@@ -606,11 +617,9 @@ def _evict_thumbnail_cache_on_start(store: object) -> None:
     max_bytes = store.get_int(SettingsKey.GALLERY_CACHE_MAX_MB) * 1024 * 1024
     report = thumbnails.evict_lru(root, max_bytes=max_bytes)
     if report.evicted_files:
-        logger.info(
-            "Startup thumbnail cache eviction: removed %d file(s), freed %d bytes under %s.",
-            report.evicted_files,
-            report.evicted_bytes,
-            root,
+        _tell_user(
+            f"Trimmed the thumbnail cache under {root}: {report.evicted_files} file(s), "
+            f"{humanize.naturalsize(report.evicted_bytes)}."
         )
 
 
@@ -624,12 +633,12 @@ def main() -> int:
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
-    from photorganizer.logging_setup import configure_logging
+    from photorganizer.logging_setup import configure_logging, set_level
 
     from .log_bus import QtLogHandler
 
     handler = QtLogHandler()
-    configure_logging(extra_handlers=[handler])
+    configure_logging(extra_handlers=[handler], file_logging=True)
 
     app = QApplication.instance() or QApplication(sys.argv)
     assert isinstance(app, QApplication)
@@ -644,16 +653,19 @@ def main() -> int:
     from .views.gallery import GalleryView
     from .views.import_ import ImportView
     from .views.organize import OrganizeView
-    from .views.settings import SettingsKey, SettingsStore, SettingsView
+    from .views.settings import LOG_LEVELS, SettingsKey, SettingsStore, SettingsView
     from .views.sync import SyncView
+    from .workers import stop_all_workers
 
     store = SettingsStore()
+    set_level(dict(LOG_LEVELS).get(store.get_str(SettingsKey.LOG_LEVEL), logging.INFO))
     apply_theme(app, store.get_str(SettingsKey.THEME))
-    _purge_trash_on_start(store)
-    _evict_thumbnail_cache_on_start(store)
 
+    # Before the start-up housekeeping, so the log panel is there to show what it removed.
     window = build_main_window(handler)
     assert isinstance(window, MainWindow)
+    _purge_trash_on_start(store)
+    _evict_thumbnail_cache_on_start(store)
 
     dashboard = DashboardView(window, store)
     window.replace_view("Dashboard", dashboard.widget)
@@ -689,8 +701,10 @@ def main() -> int:
 
     window.window.show()
 
-    logger.info("Photo Organizer started.")
-    return int(app.exec())
+    _tell_user("Photo Organizer started.")
+    exit_code = int(app.exec())
+    stop_all_workers()  # the session can end without the window being closed first
+    return exit_code
 
 
 if __name__ == "__main__":

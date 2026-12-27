@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import rawpy
@@ -266,6 +267,8 @@ def test_get_thumbnail_raw_uses_embedded_preview(
         data = np.full((8, 8, 3), 128, dtype=np.uint8)
 
     class _FakeRaw:
+        sizes = SimpleNamespace(flip=0)
+
         def __enter__(self) -> _FakeRaw:
             return self
 
@@ -286,3 +289,67 @@ def test_get_thumbnail_raw_uses_embedded_preview(
     assert not thumb.is_placeholder
     assert calls["postprocess"] == 0  # embedded preview used, no full decode
     assert thumb.path.is_file()
+
+
+# --- Orientation ----------------------------------------------------------------------
+
+
+def _sideways() -> Image.Image:
+    """A 60x40 landscape frame whose left third is white, as a sensor stores a portrait shot."""
+    image = Image.new("RGB", (60, 40), color=(0, 0, 0))
+    image.paste((255, 255, 255), (0, 0, 20, 40))
+    return image
+
+
+def _white_edge(path: Path) -> str:
+    with Image.open(path) as image:
+        assert image.size == (40, 60)
+        top, bottom = image.getpixel((20, 5)), image.getpixel((20, 55))
+    assert isinstance(top, tuple) and isinstance(bottom, tuple)
+    return "top" if top[0] > bottom[0] else "bottom"
+
+
+def test_thumbnail_of_a_portrait_photo_is_upright(tmp_path: Path) -> None:
+    photo = tmp_path / "portrait.jpg"
+    exif = Image.Exif()
+    exif[274] = 6  # turn a quarter clockwise to view: the left edge becomes the top
+    _sideways().save(photo, "JPEG", exif=exif)
+    assert _white_edge(thumbnails.get_thumbnail(tmp_path, photo).path) == "top"
+    assert _white_edge(thumbnails.get_preview(tmp_path, photo).path) == "top"
+
+
+@pytest.mark.parametrize(("flip", "edge"), [(5, "bottom"), (6, "top")])
+@pytest.mark.parametrize("kind", ["bitmap", "jpeg", "tagged jpeg"])
+def test_thumbnail_of_a_portrait_raw_is_upright(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, flip: int, edge: str
+) -> None:
+    import io
+
+    import numpy as np
+
+    if kind == "bitmap":
+        thumb = SimpleNamespace(format=rawpy.ThumbFormat.BITMAP, data=np.asarray(_sideways()))
+    else:
+        exif = Image.Exif()
+        if kind == "tagged jpeg":
+            exif[274] = {5: 8, 6: 6}[flip]
+        buffer = io.BytesIO()
+        _sideways().save(buffer, "JPEG", exif=exif)
+        thumb = SimpleNamespace(format=rawpy.ThumbFormat.JPEG, data=buffer.getvalue())
+
+    class _FakeRaw:
+        sizes = SimpleNamespace(flip=flip)
+
+        def __enter__(self) -> _FakeRaw:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def extract_thumb(self) -> SimpleNamespace:
+            return thumb
+
+    monkeypatch.setattr(rawpy, "imread", lambda _p: _FakeRaw())
+    raw = tmp_path / "portrait.dng"
+    raw.write_bytes(b"raw")
+    assert _white_edge(thumbnails.get_thumbnail(tmp_path, raw).path) == edge

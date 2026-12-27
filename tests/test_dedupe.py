@@ -6,6 +6,8 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from photorganizer.core.dedupe import (
     Dedupe,
     GroupSelection,
@@ -271,3 +273,64 @@ def test_apply_review_undo_restores_exactly_the_trashed_files(tmp_path: Path) ->
     assert undo_report.restored == 2
     assert undo_report.failed == 0
     assert _parse_base_and_sequence("plain.jpg") == ("plain.jpg", 0)
+
+
+def test_only_photos_and_videos_are_considered(tmp_path: Path) -> None:
+    for name in ("p/LICENSE", "q/LICENSE", "p/a.xmp", "q/a.xmp"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_bytes(b"x" * 4096)
+    assert Dedupe(tmp_path).find() == []
+
+
+def test_every_duplicate_is_found_by_default(tmp_path: Path) -> None:
+    for i in range(600):
+        data = i.to_bytes(4, "big") * (300 + i)  # each pair has its own size
+        (tmp_path / f"{i}_a.jpg").write_bytes(data)
+        (tmp_path / f"{i}_b.jpg").write_bytes(data)
+    engine = Dedupe(tmp_path)
+    assert len(engine.find()) == 600
+    assert engine.unchecked == 0
+
+
+def test_reaching_the_verify_limit_is_not_silent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    for i in range(5):
+        for side in "ab":
+            (tmp_path / f"{i}_{side}.jpg").write_bytes(bytes([i]) * (2000 + i))
+    engine = Dedupe(tmp_path, max_verify=4)
+    assert len(engine.find()) == 2
+    assert engine.unchecked == 6
+    assert "6 possible duplicates were not checked" in caplog.text
+
+
+@pytest.mark.parametrize("change", ["gone", "edited"])
+def test_apply_review_keeps_a_group_whose_keeper_has_changed(tmp_path: Path, change: str) -> None:
+    """The scan is a snapshot: by the time of the click the kept file may be gone."""
+    keep = _write(tmp_path / "a.jpg", _BLOB_A, mtime=1000)
+    dup = _write(tmp_path / "b.jpg", _BLOB_A, mtime=2000)
+    engine = Dedupe(tmp_path)
+    review = engine.enrich(engine.find())
+    if change == "gone":
+        keep.unlink()
+    else:
+        keep.write_bytes(b"cropped")
+
+    result = apply_review(tmp_path, review, [GroupSelection.default_for(review[0])], delete=True)
+    assert dup.exists()
+    assert result.processed == 0
+
+
+def test_find_stops_when_cancelled(tmp_path: Path) -> None:
+    for size in (2000, 3000, 4000):
+        for name in "ab":
+            _write(tmp_path / f"{name}{size}.jpg", b"x" * size)
+
+    class _Cancelled:
+        def is_cancelled(self) -> bool:
+            return True
+
+    engine = Dedupe(tmp_path)
+    assert len(engine.find()) == 3
+    assert engine.find(is_cancelled=_Cancelled()) == []
+    assert engine.enrich(engine.find(), is_cancelled=_Cancelled()) == []

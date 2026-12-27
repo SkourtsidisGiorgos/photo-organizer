@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import logging
 import re
+import shlex
 import sys
+from collections.abc import Sequence
 from datetime import timedelta
 from enum import Enum
 from pathlib import Path
@@ -17,6 +19,7 @@ from pathlib import Path
 import humanize
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from photorganizer import __version__
@@ -24,30 +27,37 @@ from photorganizer.cli.progress import RichProgressReporter, log_result
 from photorganizer.core import clean, convert, templates, trash
 from photorganizer.core import stats as stats_core
 from photorganizer.core.dedupe import Dedupe, GroupSelection, ReviewGroup, apply_review
+from photorganizer.core.fileops import InsufficientSpaceError
 from photorganizer.core.importer import (
     ImportOverlapError,
     ImportPlan,
     ImportResult,
     execute_import,
+    is_source_fully_imported,
     plan_import,
 )
 from photorganizer.core.index import status, update, verify
 from photorganizer.core.organizer import DiskSpaceError, Organizer
+from photorganizer.core.scan import describe_types
 from photorganizer.core.sync import (
+    DeletionPolicy,
     DiffEntry,
     DiffStatus,
+    Layout,
     LibraryDiff,
     Resolution,
+    RiskyPlanError,
     SyncAction,
     SyncMode,
     SyncPlan,
     SyncReport,
+    SyncRootError,
     compare,
     execute,
     plan,
 )
 from photorganizer.logging_setup import configure_logging
-from photorganizer.models import DuplicatePolicy
+from photorganizer.models import DuplicatePolicy, OperationResult
 
 app = typer.Typer(
     name="photorganizer",
@@ -78,6 +88,15 @@ def _require_dir(path: Path) -> None:
         raise typer.BadParameter(f"directory does not exist: {path}")
 
 
+def _print_paths(title: str, paths: Sequence[object], limit: int = 20) -> None:
+    """Print a heading and up to ``limit`` indented lines, saying how many were left out."""
+    console.print(title)
+    for path in paths[:limit]:
+        console.print(f"  {escape(str(path))}")
+    if len(paths) > limit:
+        console.print(f"  ... and {len(paths) - limit} more")
+
+
 def _dry_run_banner(delete: bool) -> None:
     if not delete:
         console.print(
@@ -85,16 +104,24 @@ def _dry_run_banner(delete: bool) -> None:
         )
 
 
-def _print_undo_hint(root: Path, result: object) -> None:
+def _print_undo_hint(root: Path, result: OperationResult) -> None:
     """After a delete run, print the trash operation id and the exact undo command."""
-    from photorganizer.models import OperationResult
-
-    assert isinstance(result, OperationResult)
     if result.operation_id:
         console.print(
             f"[green]Moved {result.processed} file(s) to trash[/] "
             f"(operation [bold]{result.operation_id}[/]). "
-            f"Undo with: [bold]photorganizer undo {root} {result.operation_id}[/]"
+            f"Undo with: [bold]photorganizer undo {shlex.quote(str(root))} "
+            f"{result.operation_id}[/]"
+        )
+
+
+def _print_replaced_hint(root: Path, result: OperationResult) -> None:
+    """After a run that replaced files, say where the old versions are."""
+    if result.operation_id:
+        console.print(
+            f"[green]Replaced files are in the trash[/] (operation "
+            f"[bold]{result.operation_id}[/]). Undo with: "
+            f"[bold]photorganizer undo {shlex.quote(str(root))} {result.operation_id}[/]"
         )
 
 
@@ -165,6 +192,12 @@ def organize(
             f"[yellow]{low_confidence} file(s) will be dated from filesystem time — "
             "verify before executing.[/]"
         )
+    left_behind = organizer.left_behind(plan)
+    if left_behind:
+        console.print(
+            f"[yellow]{len(left_behind)} file(s) are not photos or videos and stay where they "
+            f"are:[/] {describe_types(left_behind)}"
+        )
     if dry_run:
         console.print("[yellow]DRY RUN[/] — no files will be written.")
     try:
@@ -174,6 +207,10 @@ def organize(
         console.print(f"[red]Error:[/] {exc}")
         raise typer.Exit(code=1) from exc
     log_result(logger, result)
+    _print_replaced_hint(dest, result)
+    if result.failed:
+        _print_paths(f"[red]{result.failed} file(s) failed:[/]", result.failed_files)
+        raise typer.Exit(code=1)
 
 
 def _stdin_is_tty() -> bool:
@@ -189,9 +226,7 @@ def _interactive_selections(review_groups: list[ReviewGroup]) -> list[GroupSelec
         for idx, member in enumerate(group.members):
             marker = " [green](suggested keeper)[/]" if idx == group.suggested_keeper else ""
             console.print(f"  [{idx}] {member.path} — {humanize.naturalsize(member.size)}{marker}")
-        raw = typer.prompt(
-            "Keeper index", default=str(group.suggested_keeper), show_default=True
-        )
+        raw = typer.prompt("Keeper index", default=str(group.suggested_keeper), show_default=True)
         try:
             choice = int(raw)
             if not 0 <= choice < len(group.members):
@@ -210,7 +245,9 @@ def dedupe(
     workers: int | None = typer.Option(None, "--workers", help="Parallel hashing workers."),
     min_size: int = typer.Option(1024, "--min-size", help="Ignore files smaller than this."),
     confidence: float = typer.Option(0.95, "--confidence", help="Confidence threshold."),
-    max_verify: int = typer.Option(1000, "--max-verify", help="Max files to content-verify."),
+    max_verify: int | None = typer.Option(
+        None, "--max-verify", help="Stop after content-checking this many files (default: all)."
+    ),
     interactive: bool = typer.Option(
         False,
         "--interactive",
@@ -229,6 +266,11 @@ def dedupe(
     )
     groups = engine.find()
     console.print(f"Found {len(groups)} duplicate group(s).")
+    if engine.unchecked:
+        console.print(
+            f"[yellow]{engine.unchecked} possible duplicate(s) were not checked[/] because of "
+            "--max-verify."
+        )
 
     if interactive and not _stdin_is_tty():
         console.print(
@@ -251,6 +293,8 @@ def dedupe(
             result = engine.apply(groups, delete=delete, reporter=reporter)
     log_result(logger, result)
     _print_undo_hint(directory, result)
+    if result.failed:
+        raise typer.Exit(code=1)
 
 
 @app.command("clean-blur")
@@ -268,6 +312,8 @@ def clean_blur(
         )
     log_result(logger, result)
     _print_undo_hint(directory, result)
+    if result.failed:
+        raise typer.Exit(code=1)
 
 
 @app.command("clean-small")
@@ -285,6 +331,8 @@ def clean_small(
         )
     log_result(logger, result)
     _print_undo_hint(directory, result)
+    if result.failed:
+        raise typer.Exit(code=1)
 
 
 @app.command("clean-pairs")
@@ -299,6 +347,8 @@ def clean_pairs(
         result = clean.clean_dng_jpg_pairs(directory, delete=delete, reporter=reporter)
     log_result(logger, result)
     _print_undo_hint(directory, result)
+    if result.failed:
+        raise typer.Exit(code=1)
 
 
 @app.command("convert")
@@ -306,17 +356,28 @@ def convert_raw(
     source: Path = typer.Argument(..., help="Source directory with RAW files."),
     dest: Path = typer.Argument(..., help="Destination directory for JPGs."),
     quality: int = typer.Option(95, "--quality", min=1, max=100, help="JPG quality."),
-    skip_existing: bool = typer.Option(
-        False, "--skip-existing", help="Skip RAWs whose JPG already exists."
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite/--skip-existing",
+        help="What to do when the JPG already exists: replace it (the old one goes to the "
+        "trash) or skip that RAW (default).",
     ),
 ) -> None:
     """Convert RAW files to JPG (mirrors the source tree; never deletes RAWs)."""
     _require_dir(source)
     with RichProgressReporter() as reporter:
         result = convert.convert_raw_to_jpg(
-            source, dest, quality=quality, skip_existing=skip_existing, reporter=reporter
+            source, dest, quality=quality, overwrite=overwrite, reporter=reporter
         )
     log_result(logger, result)
+    if result.skipped:
+        console.print(
+            f"[yellow]{result.skipped} RAW file(s) already had a JPG[/] — left untouched. Pass "
+            "[bold]--overwrite[/] to convert them anyway."
+        )
+    _print_replaced_hint(dest, result)
+    if result.failed:
+        raise typer.Exit(code=1)
 
 
 # --- Stats / dashboard command -------------------------------------------------
@@ -461,15 +522,25 @@ def _print_import_plan(imp_plan: ImportPlan) -> None:
     console.print(table)
 
     if imp_plan.scan_failures:
-        console.print(f"[yellow]{len(imp_plan.scan_failures)} file(s) could not be read:[/]")
-        for path in imp_plan.scan_failures[:10]:
-            console.print(f"  {path}")
+        _print_paths(
+            f"[red]{len(imp_plan.scan_failures)} file(s)/folder(s) could not be read:[/]",
+            imp_plan.scan_failures,
+            limit=10,
+        )
+    if imp_plan.unsupported:
+        _print_paths(
+            f"[yellow]{len(imp_plan.unsupported)} file(s) are not photos or videos and will NOT "
+            f"be imported[/] ({describe_types(imp_plan.unsupported)}):",
+            imp_plan.unsupported,
+            limit=10,
+        )
 
     new_items = imp_plan.new_items
     if not new_items:
         console.print(
-            "[green]Nothing new to import.[/]" if imp_plan.items else "[yellow]No supported "
-            "photos or videos found in this source.[/]"
+            "[green]Nothing new to import.[/]"
+            if imp_plan.items
+            else "[yellow]No supported photos or videos found in this source.[/]"
         )
         return
 
@@ -481,7 +552,7 @@ def _print_import_plan(imp_plan: ImportPlan) -> None:
         low_confidence = " (low confidence)" if item.date_source in ("filesystem", "now") else ""
         preview.add_row(
             item.source.name,
-            f"{item.taken.year}/{item.taken.month:02d}/{item.dest.name}",
+            item.dest.relative_to(imp_plan.library).as_posix(),
             f"{item.taken.strftime('%Y-%m-%d %H:%M:%S')}{low_confidence}",
         )
     console.print(preview)
@@ -522,8 +593,11 @@ def import_(
         "--fast",
         help="Size+name heuristic instead of hashing every source file. Weaker guarantee.",
     ),
+    template: str = typer.Option(
+        templates.DEFAULT_TEMPLATE, "--template", help="Destination folder template."
+    ),
 ) -> None:
-    """Import new media from <source> into <library>/YEAR/MM/.
+    """Import new media from <source> into <library>/<template>/ (default: YEAR/MM).
 
     Copies, never moves or deletes anything on the source. Dry-run by default; pass
     --execute to copy.
@@ -534,9 +608,14 @@ def import_(
     try:
         with RichProgressReporter() as reporter:
             imp_plan = plan_import(
-                source, library, duplicate_policy=duplicates, exact=not fast, progress=reporter
+                source,
+                library,
+                duplicate_policy=duplicates,
+                exact=not fast,
+                template=template,
+                progress=reporter,
             )
-    except ImportOverlapError as exc:
+    except (ImportOverlapError, templates.TemplateError, OSError) as exc:
         console.print(f"[red]Error:[/] {exc}")
         raise typer.Exit(code=1) from exc
 
@@ -546,15 +625,33 @@ def import_(
         console.print("[yellow]DRY RUN[/] — nothing copied. Pass [bold]--execute[/] to apply.")
         return
 
-    if not imp_plan.new_items:
-        return
-
-    with RichProgressReporter() as reporter:
-        result = execute_import(imp_plan, progress=reporter)
+    try:
+        with RichProgressReporter() as reporter:
+            result = execute_import(imp_plan, progress=reporter)
+    except InsufficientSpaceError as exc:
+        console.print(f"[red]Error:[/] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
     _log_import_result(result)
-    console.print(
-        "[green]Source not modified[/] — safe to format after checking the result above."
-    )
+    if result.operation_id:
+        console.print(
+            f"[green]Replaced files are in the trash[/] (operation [bold]{result.operation_id}[/])."
+        )
+    if is_source_fully_imported(imp_plan, result):
+        console.print(
+            "[green]Everything on the source is in the library, verified by checksum.[/] "
+            "Sync your backup drive before formatting the source."
+        )
+    else:
+        reasons = []
+        if result.failed:
+            reasons.append(f"{result.failed} file(s) failed to copy")
+        if imp_plan.left_behind:
+            reasons.append(f"{len(imp_plan.left_behind)} file(s) were not imported (see above)")
+        if fast:
+            reasons.append("--fast only compared names and sizes")
+        console.print(
+            f"[bold red]Do NOT format the source yet:[/] {'; '.join(reasons) or 'incomplete'}."
+        )
     if result.failed:
         raise typer.Exit(code=1)
 
@@ -581,8 +678,10 @@ def index_update(
         result.failed,
         result.duration_seconds,
     )
-    if result.failed_files:
-        logger.warning("Failed files: %s", ", ".join(result.failed_files[:10]))
+    unreadable = [f"{d}/" for d in result.unreadable_dirs] + result.failed_files
+    if unreadable:
+        _print_paths("[red]Could not be read (NOT protected by the index):[/]", unreadable)
+        raise typer.Exit(code=1)
 
 
 @index_app.command("verify")
@@ -609,19 +708,13 @@ def index_verify(
     )
 
     if result.corrupted_files:
-        console.print("[red]Corrupted files detected:[/]")
-        for cf in result.corrupted_files[:20]:
-            console.print(f"  {cf.relative_path}")
-        if len(result.corrupted_files) > 20:
-            console.print(f"  ... and {len(result.corrupted_files) - 20} more")
-        raise typer.Exit(code=1)
-
+        _print_paths(
+            "[red]Corrupted files detected:[/]", [c.relative_path for c in result.corrupted_files]
+        )
     if result.unreadable_files:
-        console.print("[yellow]Unreadable files:[/]")
-        for uf in result.unreadable_files[:10]:
-            console.print(f"  {uf}")
-        if len(result.unreadable_files) > 10:
-            console.print(f"  ... and {len(result.unreadable_files) - 10} more")
+        _print_paths("[red]Missing or unreadable files:[/]", result.unreadable_files)
+    if result.corrupted_files or result.unreadable_files:
+        raise typer.Exit(code=1)
 
 
 @index_app.command("status")
@@ -655,6 +748,12 @@ class ResolveArg(Enum):
     keep_b = "keep-b"
 
 
+class DeletedArg(Enum):
+    ignore = "ignore"
+    apply = "apply"
+    restore = "restore"
+
+
 def _to_sync_mode(mode: SyncModeArg) -> SyncMode:
     return "mirror" if mode is SyncModeArg.mirror else "additive"
 
@@ -665,6 +764,10 @@ _DIFF_GROUPS: tuple[DiffStatus, ...] = (
     "mismatch",
     "corrupt_a",
     "corrupt_b",
+    "unreadable",
+    "moved",
+    "deleted_in_a",
+    "deleted_in_b",
 )
 _GROUP_LABELS: dict[DiffStatus, str] = {
     "missing_in_b": "Missing in B",
@@ -672,12 +775,17 @@ _GROUP_LABELS: dict[DiffStatus, str] = {
     "mismatch": "Mismatch",
     "corrupt_a": "Corrupt in A",
     "corrupt_b": "Corrupt in B",
+    "unreadable": "Unreadable",
+    "moved": "In a different folder",
+    "deleted_in_a": "Deleted from A",
+    "deleted_in_b": "Deleted from B",
 }
 _DETAIL_LIMIT = 20
 
 _PLAN_ACTIONS: tuple[SyncAction, ...] = (
     "copy",
     "overwrite",
+    "move",
     "quarantine",
     "needs_decision",
     "skip",
@@ -685,7 +793,8 @@ _PLAN_ACTIONS: tuple[SyncAction, ...] = (
 _ACTION_LABELS: dict[SyncAction, str] = {
     "copy": "Copy",
     "overwrite": "Overwrite",
-    "quarantine": "Quarantine (from B)",
+    "move": "Rename in place",
+    "quarantine": "Move to trash",
     "needs_decision": "Needs decision",
     "skip": "Skip",
 }
@@ -715,9 +824,11 @@ def _print_diff(diff: LibraryDiff, *, full: bool) -> None:
             humanize.naturalsize(sum(_entry_bytes(e) for e in entries)),
         )
     identical = diff.by_status("identical")
-    summary.add_row("Identical", str(len(identical)), humanize.naturalsize(sum(
-        e.a.size for e in identical if e.a is not None
-    )))
+    summary.add_row(
+        "Identical",
+        str(len(identical)),
+        humanize.naturalsize(sum(e.a.size for e in identical if e.a is not None)),
+    )
     console.print(summary)
 
     if diff.case_conflicts:
@@ -728,8 +839,24 @@ def _print_diff(diff: LibraryDiff, *, full: bool) -> None:
         for conflict in diff.case_conflicts:
             console.print(f"  {' / '.join(conflict.variants)}")
 
-    if not any_diff:
+    unreadable_dirs = [
+        f"{root / folder}/"
+        for root, folders in (
+            (diff.root_a, diff.unreadable_dirs_a),
+            (diff.root_b, diff.unreadable_dirs_b),
+        )
+        for folder in folders
+    ]
+    if unreadable_dirs:
+        _print_paths(
+            f"[red]{len(unreadable_dirs)} folder(s) could not be read[/] — their contents are "
+            f"unknown, not missing:",
+            unreadable_dirs,
+        )
+
+    if diff.is_identical:
         console.print("[green]No differences.[/]")
+    if not any_diff:
         return
 
     for group in _DIFF_GROUPS:
@@ -744,7 +871,12 @@ def _print_diff(diff: LibraryDiff, *, full: bool) -> None:
         for entry in shown:
             size_a = humanize.naturalsize(entry.a.size) if entry.a is not None else "—"
             size_b = humanize.naturalsize(entry.b.size) if entry.b is not None else "—"
-            detail.add_row(entry.relative_path, size_a, size_b)
+            path = entry.relative_path
+            if entry.path_in_b is not None:
+                path = f"{path}  (on B: {entry.path_in_b})"
+            elif entry.unreadable_on:
+                path = f"{path}  (on {' and '.join(entry.unreadable_on)})"
+            detail.add_row(escape(path), size_a, size_b)
         console.print(detail)
         if not full and len(entries) > _DETAIL_LIMIT:
             remaining = len(entries) - _DETAIL_LIMIT
@@ -780,30 +912,48 @@ def _print_plan(sync_plan: SyncPlan) -> None:
 
 def _log_sync_report(report: SyncReport) -> None:
     logger.info(
-        "Sync summary: %d copied, %d overwritten, %d quarantined, %d skipped, "
+        "Sync summary: %d copied, %d overwritten, %d renamed, %d moved to trash, %d skipped, "
         "%d needing decision, %d failed (%.1fs)",
         report.copied,
         report.overwritten,
+        report.moved,
         report.quarantined,
         report.skipped,
         report.needs_decision,
         report.failed,
         report.duration_seconds,
     )
-    if report.quarantine_dir is not None:
-        logger.info("Quarantined files moved to: %s", report.quarantine_dir)
-        op_id = report.quarantine_dir.name
-        library_root = report.quarantine_dir.parent.parent.parent
+    for library_root, op_id in report.trash_operations:
+        what = "Removed files" if op_id.endswith("quarantine") else "Previous versions"
         console.print(
-            f"[green]Quarantined {report.quarantined} file(s)[/] (operation [bold]{op_id}[/]). "
-            f"Undo with: [bold]photorganizer undo {library_root} {op_id}[/]"
+            f"[green]{what} are in the trash[/] (operation [bold]{op_id}[/]). "
+            f"Undo with: [bold]photorganizer undo {shlex.quote(str(library_root))} {op_id}[/]"
         )
     if report.failed_files:
-        console.print("[red]Failed:[/]")
-        for f in report.failed_files[:20]:
-            console.print(f"  {f.relative_path}: {f.error}")
-        if len(report.failed_files) > 20:
-            console.print(f"  ... and {len(report.failed_files) - 20} more")
+        _print_paths(
+            "[red]Failed:[/]", [f"{f.relative_path}: {f.error}" for f in report.failed_files]
+        )
+    if report.unreadable:
+        console.print(
+            f"[red]{report.unreadable} file(s) could not be read[/] and are not backed up by "
+            f"this sync — run 'sync compare' for the list."
+        )
+
+
+def _compare_or_exit(root_a: Path, root_b: Path, *, deep_verify: bool) -> LibraryDiff:
+    """Run compare(), turning expected problems into a message and exit code 1."""
+    _require_dir(root_a)
+    _require_dir(root_b)
+    try:
+        with RichProgressReporter() as reporter:
+            diff = compare(root_a, root_b, deep_verify=deep_verify, progress=reporter)
+    except (SyncRootError, OSError) as exc:
+        console.print(f"[red]Error:[/] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    if not diff.complete:
+        console.print("[red]Compare was cancelled; the result is incomplete.[/]")
+        raise typer.Exit(code=1)
+    return diff
 
 
 @sync_app.command("compare")
@@ -816,14 +966,7 @@ def sync_compare(
     full: bool = typer.Option(False, "--full", help="List every file in large groups."),
 ) -> None:
     """Diff two library roots by content. Never changes anything."""
-    _require_dir(root_a)
-    _require_dir(root_b)
-    with RichProgressReporter() as reporter:
-        diff = compare(root_a, root_b, deep_verify=deep_verify, progress=reporter)
-    if not diff.complete:
-        console.print("[red]Compare was cancelled; diff is incomplete.[/]")
-        raise typer.Exit(code=1)
-    _print_diff(diff, full=full)
+    _print_diff(_compare_or_exit(root_a, root_b, deep_verify=deep_verify), full=full)
 
 
 @sync_app.command("run")
@@ -834,7 +977,7 @@ def sync_run(
         SyncModeArg.additive, "--mode", help="additive (default) or mirror."
     ),
     allow_delete: bool = typer.Option(
-        False, "--allow-delete", help="Mirror mode only: quarantine B-only files."
+        False, "--allow-delete", help="Mirror mode only: move B-only files to B's trash."
     ),
     execute_flag: bool = typer.Option(
         False, "--execute", help="Actually write. Without this, only the plan is shown."
@@ -842,18 +985,27 @@ def sync_run(
     resolve: ResolveArg | None = typer.Option(
         None, "--resolve", help="Apply keep-a/keep-b to every mismatched/corrupt file."
     ),
+    layout: ResolveArg | None = typer.Option(
+        None,
+        "--layout",
+        help="Files both drives have in different folders: rename to match A's or B's layout.",
+    ),
+    deleted: DeletedArg = typer.Option(
+        DeletedArg.ignore,
+        "--deleted",
+        help="Additive mode: files you cleaned/deduplicated on one drive — leave them (ignore), "
+        "remove them from the other drive too (apply), or copy them back (restore).",
+    ),
     deep_verify: bool = typer.Option(False, "--deep-verify", help="Re-hash to detect bitrot."),
     yes: bool = typer.Option(False, "--yes", help="Skip confirmation prompts (for scripts)."),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Run even if the plan looks like a mistake (mass removal, swapped drives, ...).",
+    ),
 ) -> None:
     """Reconcile two library roots. Dry-run by default; pass --execute to write."""
-    _require_dir(root_a)
-    _require_dir(root_b)
-
-    with RichProgressReporter() as reporter:
-        diff = compare(root_a, root_b, deep_verify=deep_verify, progress=reporter)
-    if not diff.complete:
-        console.print("[red]Compare was cancelled; aborting.[/]")
-        raise typer.Exit(code=1)
+    diff = _compare_or_exit(root_a, root_b, deep_verify=deep_verify)
 
     resolutions: dict[str, Resolution] = {}
     if resolve is not None:
@@ -865,16 +1017,49 @@ def sync_run(
         ]
         if decidable and not yes:
             proceed = typer.confirm(
-                f"Apply --resolve {resolve.value} to {len(decidable)} "
-                "mismatched/corrupt file(s)?"
+                f"Apply --resolve {resolve.value} to {len(decidable)} mismatched/corrupt file(s)?"
             )
             if not proceed:
                 console.print("Aborted.")
                 raise typer.Exit(code=1)
         resolutions = dict.fromkeys(decidable, value)
 
-    sync_plan = plan(diff, _to_sync_mode(mode), allow_delete=allow_delete, resolutions=resolutions)
+    chosen_layout: Layout | None = None
+    if layout is not None:
+        chosen_layout = "keep_a" if layout is ResolveArg.keep_a else "keep_b"
+    deletions: DeletionPolicy | None = None
+    if deleted is not DeletedArg.ignore:
+        deletions = "apply" if deleted is DeletedArg.apply else "restore"
+    sync_plan = plan(
+        diff,
+        _to_sync_mode(mode),
+        allow_delete=allow_delete,
+        resolutions=resolutions,
+        layout=chosen_layout,
+        deletions=deletions,
+    )
     _print_plan(sync_plan)
+
+    moved = diff.counts["moved"]
+    if moved and mode is SyncModeArg.additive and layout is None:
+        console.print(
+            f"[yellow]{moved} file(s) are on both drives but in different folders[/] — left as "
+            "they are. Pass --layout keep-a|keep-b to match one drive's folders."
+        )
+    deleted_count = diff.counts["deleted_in_a"] + diff.counts["deleted_in_b"]
+    if deleted_count and mode is SyncModeArg.additive and deletions is None:
+        console.print(
+            f"[yellow]{deleted_count} file(s) were deleted on one drive only[/] — left as they "
+            "are. Pass --deleted apply|restore to decide."
+        )
+    unreadable = diff.counts["unreadable"] + len(diff.unreadable_dirs_a + diff.unreadable_dirs_b)
+    if unreadable:
+        console.print(
+            f"[red]{unreadable} file(s)/folder(s) could not be read[/] and will not be synced — "
+            "run 'sync compare' for the list, and consider checking the disk."
+        )
+    for risk in sync_plan.risks:
+        console.print(f"[bold red]WARNING:[/] {escape(risk)}")
 
     if sync_plan.needs_decision:
         console.print(
@@ -887,21 +1072,31 @@ def sync_run(
         console.print("[yellow]DRY RUN[/] — nothing written. Pass [bold]--execute[/] to apply.")
         return
 
-    if mode is SyncModeArg.mirror and allow_delete:
-        quarantine_count = sum(1 for i in sync_plan.items if i.action == "quarantine")
-        if quarantine_count and not yes:
-            proceed = typer.confirm(
-                f"This will quarantine {quarantine_count} file(s) that exist only on B "
-                "(moved, never deleted). Continue?"
-            )
-            if not proceed:
-                console.print("Aborted.")
-                raise typer.Exit(code=1)
+    if sync_plan.risks and not force:
+        console.print(
+            "[red]Nothing was done.[/] If this is really what you want, repeat with "
+            "[bold]--force[/]."
+        )
+        raise typer.Exit(code=1)
 
-    with RichProgressReporter() as reporter:
-        report = execute(sync_plan, progress=reporter)
+    quarantine_count = sum(1 for i in sync_plan.items if i.action == "quarantine")
+    if quarantine_count and not yes:
+        proceed = typer.confirm(
+            f"This will move {quarantine_count} file(s) that exist on only one drive to that "
+            "drive's trash (undoable). Continue?"
+        )
+        if not proceed:
+            console.print("Aborted.")
+            raise typer.Exit(code=1)
+
+    try:
+        with RichProgressReporter() as reporter:
+            report = execute(sync_plan, accept_risks=force, progress=reporter)
+    except (SyncRootError, RiskyPlanError, InsufficientSpaceError, OSError) as exc:
+        console.print(f"[red]Error:[/] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
     _log_sync_report(report)
-    if report.failed:
+    if report.failed or report.cancelled or unreadable:
         raise typer.Exit(code=1)
 
 
@@ -912,14 +1107,7 @@ def sync_verify(
     deep_verify: bool = typer.Option(False, "--deep-verify", help="Re-hash to detect bitrot."),
 ) -> None:
     """Exit 0 iff the two roots are content-identical."""
-    _require_dir(root_a)
-    _require_dir(root_b)
-
-    with RichProgressReporter() as reporter:
-        diff = compare(root_a, root_b, deep_verify=deep_verify, progress=reporter)
-    if not diff.complete:
-        console.print("[red]Compare was cancelled; cannot verify.[/]")
-        raise typer.Exit(code=1)
+    diff = _compare_or_exit(root_a, root_b, deep_verify=deep_verify)
 
     if diff.is_identical:
         identical = diff.by_status("identical")
@@ -941,6 +1129,15 @@ def sync_verify(
         parts.append(f"{counts['mismatch']} mismatch")
     if corrupt:
         parts.append(f"{corrupt} corrupt")
+    unreadable = counts["unreadable"] + len(diff.unreadable_dirs_a + diff.unreadable_dirs_b)
+    if unreadable:
+        parts.append(f"{unreadable} unreadable")
+    if counts["moved"]:
+        parts.append(f"{counts['moved']} in a different folder")
+    if counts["deleted_in_a"]:
+        parts.append(f"{counts['deleted_in_a']} deleted from A")
+    if counts["deleted_in_b"]:
+        parts.append(f"{counts['deleted_in_b']} deleted from B")
     if diff.case_conflicts:
         parts.append(f"{len(diff.case_conflicts)} case conflict(s)")
     console.print(f"[red]DIFFERENT[/]: {', '.join(parts)} — run 'sync compare' for details")

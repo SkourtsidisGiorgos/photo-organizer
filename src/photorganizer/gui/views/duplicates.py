@@ -44,7 +44,6 @@ from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import OperationResult
 
 if TYPE_CHECKING:
-
     from photorganizer.gui.app import MainWindow
 
 logger = logging.getLogger(__name__)
@@ -125,6 +124,7 @@ class DuplicatesReviewSection:
         self._shell = shell
         self._store = store
         self._worker: Worker | None = None
+        self._total_files = 0
         self._thumb_workers: list[Worker] = []
         self._directory: Path | None = None
         self._review_groups: list[ReviewGroup] = []
@@ -317,8 +317,8 @@ class DuplicatesReviewSection:
         captured: list[ReviewGroup] = []
 
         def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
-            groups = engine.find()
-            captured.extend(engine.enrich(groups))
+            groups = engine.find(reporter=rep, is_cancelled=cancel)
+            captured.extend(engine.enrich(groups, is_cancelled=cancel))
             return OperationResult(processed=len(captured))
 
         def on_done(_result: object) -> None:
@@ -451,6 +451,8 @@ class DuplicatesReviewSection:
         if directory is None:
             return
         group = self._review_groups[row]
+        for running in self._thumb_workers:
+            running.cancel()  # only the group on screen matters
         members = list(group.members)
         captured: dict[int, Path] = {}
 
@@ -465,8 +467,12 @@ class DuplicatesReviewSection:
         def on_done(_result: object) -> None:
             if worker in self._thumb_workers:
                 self._thumb_workers.remove(worker)
-            if self._current_group != row:
-                return  # user already moved to a different group; discard
+            # Moved to another group, or scanned again: never show one photo's thumbnail next
+            # to another photo's name, this is where people decide what to delete.
+            if worker.is_cancelled() or self._current_group != row:
+                return
+            if self._review_groups[row] is not group:
+                return
             self._thumbnail_paths.update(captured)
             for i, path in captured.items():
                 item = self.table.item(i, _COL_THUMB)
@@ -479,10 +485,9 @@ class DuplicatesReviewSection:
                 self._thumb_workers.remove(worker)
             logger.warning("Thumbnail decode failed for group %d: %s", row, message)
 
-        worker = Worker(job, QtProgressReporter())
+        worker = Worker(job, QtProgressReporter(), background=True)
         self._thumb_workers.append(worker)
-        worker.finished.connect(on_done)
-        worker.failed.connect(on_failed)
+        worker.deliver_to(self.widget, on_done, on_failed)
         worker.start()
 
     # --- Selection changes ------------------------------------------------------------
@@ -640,11 +645,23 @@ class DuplicatesReviewSection:
         reporter = QtProgressReporter()
         worker = Worker(job, reporter)
         self._worker = worker
-        worker.finished.connect(on_done)
-        worker.failed.connect(self._on_failed)
+        worker.deliver_to(
+            self.widget,
+            on_done,
+            self._on_failed,
+            on_started=self._on_started,
+            on_progress=self._on_progress,
+        )
         self.scan_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         worker.start()
+
+    def _on_started(self, total_files: int, total_bytes: int) -> None:
+        self._total_files = total_files
+        self._shell.set_progress(0, max(total_files, 1))
+
+    def _on_progress(self, files_done: int, bytes_done: int) -> None:
+        self._shell.set_progress(files_done, max(self._total_files, 1))
 
     def _on_failed(self, message: str) -> None:
         logger.error("Duplicate review operation failed: %s", message)
@@ -652,9 +669,10 @@ class DuplicatesReviewSection:
         self._finish_worker()
 
     def _finish_worker(self) -> None:
-        if self._worker is not None:
-            self._worker.wait(2000)
+        if self._worker is not None and self._worker.is_cancelled():
+            self._shell.set_status("Cancelled")
         self._worker = None
+        self._shell.clear_progress()
         self.scan_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
 

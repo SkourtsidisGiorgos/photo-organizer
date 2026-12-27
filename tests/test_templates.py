@@ -26,9 +26,7 @@ def test_month_name_field_renders_full_english_name() -> None:
 
 
 def test_day_and_kind_fields() -> None:
-    rendered = templates.render_template(
-        "{year}/{month}/{day}/{kind}", _SAMPLE, MediaKind.RAW
-    )
+    rendered = templates.render_template("{year}/{month}/{day}/{kind}", _SAMPLE, MediaKind.RAW)
     assert rendered == Path("2023") / "07" / "04" / "raw"
 
 

@@ -311,7 +311,7 @@ class OrganizeView:
         captured: list[PlannedMove] = []
 
         def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
-            captured.extend(organizer.plan())
+            captured.extend(organizer.plan(should_cancel=cancel.is_cancelled))
             return OperationResult(processed=len(captured))
 
         def on_done(_result: object) -> None:
@@ -378,7 +378,7 @@ class OrganizeView:
         organizer = self._build_organizer(dry_run=dry_run)
         if organizer is None:
             return
-        self._run_execute(organizer, plan=None)
+        self._run_execute(organizer)
 
     def _on_retry(self) -> None:
         failed = self._last_failed()
@@ -387,17 +387,19 @@ class OrganizeView:
         organizer = self._build_organizer(dry_run=self.dry_run_check.isChecked())
         if organizer is None:
             return
-        wanted = set(failed)
-        plan = [m for m in organizer.plan() if m.source in wanted]
-        logger.info("Retrying %d failed file(s)…", len(plan))
-        self._run_execute(organizer, plan=plan)
+        logger.info("Retrying %d failed file(s)…", len(failed))
+        self._run_execute(organizer, only=set(failed))
 
-    def _run_execute(self, organizer: Organizer, plan: list[PlannedMove] | None) -> None:
+    def _run_execute(self, organizer: Organizer, only: set[Path] | None = None) -> None:
+        """Plan and organize off the UI thread; ``only`` limits it to those source files."""
         kind = "(dry-run) " if organizer.dry_run else ""
         logger.info("Starting %sorganize…", kind)
         self._shell.set_status(f"{kind}Organizing…")
 
         def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
+            plan = organizer.plan(should_cancel=cancel.is_cancelled)
+            if only is not None:
+                plan = [m for m in plan if m.source in only]
             return organizer.execute(plan, rep, should_cancel=cancel.is_cancelled)
 
         self._start_worker(job, self._on_execute_done, drive_progress=True)
@@ -416,6 +418,12 @@ class OrganizeView:
             f"Processed {result.processed}, skipped {result.skipped}, "
             f"failed {result.failed} — {humanize.naturalsize(result.total_bytes)} in "
             f"{humanize.naturaldelta(result.duration_seconds)} ({speed})."
+            + (" Stopped before the end." if result.cancelled else "")
+            + (
+                " Replaced files are in the trash (Settings → Trash)."
+                if result.operation_id
+                else ""
+            )
         )
 
         self.failed_list.setRowCount(len(result.failed_files))
@@ -439,11 +447,13 @@ class OrganizeView:
         worker = Worker(job, reporter)
         self._worker = worker
 
-        worker.finished.connect(on_done)
-        worker.failed.connect(self._on_failed)
-        if drive_progress:
-            reporter.started.connect(self._on_started)
-            reporter.progress.connect(self._on_progress)
+        worker.deliver_to(
+            self.widget,
+            on_done,
+            self._on_failed,
+            on_started=self._on_started if drive_progress else None,
+            on_progress=self._on_progress if drive_progress else None,
+        )
 
         self._set_running(True)
         worker.start()
@@ -461,9 +471,10 @@ class OrganizeView:
         self._finish_worker()
 
     def _finish_worker(self) -> None:
-        if self._worker is not None:
-            self._worker.wait(2000)
+        if self._worker is not None and self._worker.is_cancelled():
+            self._shell.set_status("Cancelled")
         self._worker = None
+        self._shell.clear_progress()
         self._set_running(False)
         self.signals.job_finished.emit()
 

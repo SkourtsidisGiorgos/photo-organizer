@@ -454,3 +454,85 @@ def test_index_persists_across_reopens(make_jpeg: callable, tmp_path: Path) -> N
         with IndexDB(lib) as db:
             entries = db.get_all_entries()
             assert len(entries) == 1
+
+
+# --- Unreadable files, dates, and what gets indexed -----------------------------------------
+
+
+def _entries(lib: Path) -> dict[str, object]:
+    with IndexDB(lib) as db:
+        return {e.relative_path: e for e in db.get_all_entries()}
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores file permissions"
+)
+def test_unreadable_folder_is_reported_and_its_rows_are_kept(
+    make_jpeg: callable, tmp_path: Path
+) -> None:
+    make_jpeg(tmp_path / "ok" / "1.jpg")
+    make_jpeg(tmp_path / "bad" / "2.jpg")
+    update(tmp_path)
+
+    (tmp_path / "bad").chmod(0)
+    try:
+        report = update(tmp_path)
+    finally:
+        (tmp_path / "bad").chmod(0o755)
+
+    assert report.unreadable_dirs == ["bad"]
+    assert report.removed == 0
+    assert "bad/2.jpg" in _entries(tmp_path)
+
+
+def test_verify_keeps_cached_capture_dates(make_jpeg: callable, tmp_path: Path) -> None:
+    make_jpeg(tmp_path / "a.jpg", dt=datetime(2021, 6, 1, 10, 0))
+    update(tmp_path)
+    verify(tmp_path)
+    entry = _entries(tmp_path)["a.jpg"]
+    assert entry.verified_at is not None
+    assert entry.taken_at == datetime(2021, 6, 1, 10, 0)
+    assert entry.date_source == "exif"
+
+
+def test_v2_index_rereads_dates_but_keeps_checksums(make_jpeg: callable, tmp_path: Path) -> None:
+    """v2 cached capture times shifted by the UTC offset; v3 has to resolve them again."""
+    import sqlite3
+
+    make_jpeg(tmp_path / "a.jpg", dt=datetime(2021, 6, 1, 10, 0))
+    update(tmp_path)
+    hashed_at = _entries(tmp_path)["a.jpg"].hashed_at
+    conn = sqlite3.connect(tmp_path / _INDEX_FILENAME)
+    conn.execute("UPDATE schema_version SET version = 2")
+    conn.execute("UPDATE files SET taken_at = '2021-06-01T13:00:00'")
+    conn.commit()
+    conn.close()
+
+    assert update(tmp_path).processed == 0
+    entry = _entries(tmp_path)["a.jpg"]
+    assert entry.taken_at == datetime(2021, 6, 1, 10, 0)
+    assert entry.hashed_at == hashed_at
+
+
+def test_every_file_is_indexed_but_only_media_gets_a_date(tmp_path: Path) -> None:
+    (tmp_path / "clip.m4v").write_bytes(b"video")
+    (tmp_path / "IMG_1.xmp").write_bytes(b"sidecar")
+    (tmp_path / "._clip.m4v").write_bytes(b"mac metadata")
+    update(tmp_path)
+    entries = _entries(tmp_path)
+    assert set(entries) == {"clip.m4v", "IMG_1.xmp"}
+    assert entries["IMG_1.xmp"].taken_at is None
+    assert entries["clip.m4v"].taken_at is not None
+
+
+def test_digest_lookup_only_answers_for_unchanged_files(tmp_path: Path) -> None:
+    from photorganizer.core.index import digest_lookup
+
+    photo = tmp_path / "a.jpg"
+    photo.write_bytes(b"one")
+    assert digest_lookup(tmp_path)(photo) is None  # never indexed
+    update(tmp_path)
+    assert digest_lookup(tmp_path)(photo) == _entries(tmp_path)["a.jpg"].digest.hex()
+    photo.write_bytes(b"changed")
+    assert digest_lookup(tmp_path)(photo) is None
+    assert digest_lookup(tmp_path)(Path("/somewhere/else.jpg")) is None
