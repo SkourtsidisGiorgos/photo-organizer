@@ -74,6 +74,8 @@ class SettingsKey:
     GALLERY_THUMB_SIZE: Final = "gallery_thumb_size"
     GALLERY_SORT: Final = "gallery_sort"
     GALLERY_CACHE_MAX_MB: Final = "gallery_cache_max_mb"
+    GALLERY_OTHER_ROOT: Final = "gallery_other_root"
+    GALLERY_DELETE_ON_BOTH: Final = "gallery_delete_on_both"
 
 
 _DEFAULTS: dict[str, Any] = {
@@ -105,6 +107,8 @@ _DEFAULTS: dict[str, Any] = {
     SettingsKey.GALLERY_THUMB_SIZE: 160,
     SettingsKey.GALLERY_SORT: "taken",
     SettingsKey.GALLERY_CACHE_MAX_MB: thumbnails.DEFAULT_MAX_CACHE_BYTES // (1024 * 1024),
+    SettingsKey.GALLERY_OTHER_ROOT: "",
+    SettingsKey.GALLERY_DELETE_ON_BOTH: True,
 }
 
 #: Log-level names offered by the Settings selector, mapped to ``logging`` levels.

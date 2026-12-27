@@ -8,18 +8,19 @@ scope per the prompt — only the custom list model's row data is checked).
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
 from PIL import Image
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QItemSelectionModel, QSize, Qt
 
 from photorganizer.core import dates, thumbnails
 from photorganizer.core.gallery import GalleryNode
 from photorganizer.gui.app import MainWindow
 from photorganizer.gui.log_bus import QtLogHandler
 from photorganizer.gui.views.gallery import GalleryView
-from photorganizer.gui.views.settings import SettingsStore
+from photorganizer.gui.views.settings import SettingsKey, SettingsStore
 from photorganizer.models import MediaKind
 
 
@@ -121,7 +122,7 @@ def test_tree_widget_has_all_photos_years_and_unorganized_items(qtbot, tmp_path:
     assert any(t.startswith("All photos") for t in top_level_texts)
     assert any(t.startswith("2022") for t in top_level_texts)
     assert any(t.startswith("2023") for t in top_level_texts)
-    assert any(t.startswith("Unorganized") for t in top_level_texts)
+    assert any(t.startswith("Other folders") for t in top_level_texts)
 
 
 def test_selecting_month_loads_only_that_months_files(qtbot, tmp_path: Path) -> None:
@@ -374,3 +375,226 @@ def test_library_vanishing_after_load_is_handled_gracefully(qtbot, tmp_path: Pat
 
     assert "not found" in view.status_label.text().lower()
     assert view.model.rowCount() == 0
+
+
+# --- Selecting and deleting ---------------------------------------------------------------
+
+
+def _two_drives(tmp_path: Path) -> tuple[Path, Path]:
+    a, b = tmp_path / "a", tmp_path / "b"
+    for i in range(4):
+        _jpeg(a / "Chats" / "WhatsApp" / "2026" / f"wa{i}.jpg", color=(i * 40, 0, 0))
+    _jpeg(a / "2026" / "01" / "family.jpg", color=(0, 90, 0))
+    shutil.copytree(a, b)
+    return a, b
+
+
+def _open_chats(qtbot, tmp_path: Path) -> tuple[GalleryView, Path, Path]:
+    a, b = _two_drives(tmp_path)
+    view = _make_view(qtbot, tmp_path)
+    _load(qtbot, view, a)
+    _select_node(qtbot, view, GalleryNode.for_folder("Chats/WhatsApp/2026"))
+    view.other_edit.setText(str(b))
+    return view, a, b
+
+
+def _select_rows(view: GalleryView, *rows: int) -> None:
+    for row in rows:
+        view.list_view.selectionModel().select(
+            view.model.index(row), QItemSelectionModel.SelectionFlag.Select
+        )
+
+
+def _delete(qtbot, view: GalleryView) -> None:
+    with (
+        qtbot.waitSignal(view.signals.tree_loaded, timeout=8000),
+        qtbot.waitSignal(view.signals.delete_finished, timeout=8000),
+    ):
+        view.delete_btn.click()
+    qtbot.wait(150)
+
+
+def _chat_names(root: Path) -> list[str]:
+    return sorted(p.name for p in (root / "Chats").rglob("*.jpg"))
+
+
+def test_selected_photos_are_deleted_from_both_drives_and_can_be_restored(
+    qtbot, tmp_path: Path
+) -> None:
+    view, a, b = _open_chats(qtbot, tmp_path)
+    asked: list[tuple[int, Path | None, str]] = []
+    view.confirm_delete = lambda *args: asked.append(args) or True
+    assert not view.delete_btn.isEnabled()
+    _select_rows(view, 0, 2)
+    assert view.selection_label.text().startswith("2 selected")
+
+    _delete(qtbot, view)
+
+    assert asked == [(2, b, "")]
+    assert _chat_names(a) == _chat_names(b) == ["wa1.jpg", "wa3.jpg"]
+    assert [g.entry.path.name for g in view.model.rows()] == ["wa1.jpg", "wa3.jpg"]
+    assert view.selection_label.text() == "Deleted 2 file(s) here and 2 on the other drive."
+    assert view._tree is not None
+    assert view._tree.total_count == 3
+    assert view.tree.currentItem().text(0) == "Chats/WhatsApp/2026 (2)"
+
+    with qtbot.waitSignal(view.signals.delete_finished, timeout=8000):
+        view.undo_btn.click()
+    qtbot.wait(300)
+
+    assert _chat_names(a) == _chat_names(b) == ["wa0.jpg", "wa1.jpg", "wa2.jpg", "wa3.jpg"]
+    assert view.model.rowCount() == 4
+    assert view.undo_btn.isHidden()
+
+
+def test_answering_no_deletes_nothing(qtbot, tmp_path: Path) -> None:
+    view, a, b = _open_chats(qtbot, tmp_path)
+    view.confirm_delete = lambda *_args: False
+    view.list_view.selectAll()
+
+    view.delete_btn.click()
+    qtbot.wait(100)
+
+    assert view._delete_worker is None
+    assert len(_chat_names(a)) == len(_chat_names(b)) == 4
+
+
+def test_unplugged_other_drive_is_explained_and_only_this_one_changes(
+    qtbot, tmp_path: Path
+) -> None:
+    view, a, b = _open_chats(qtbot, tmp_path)
+    b.rename(tmp_path / "unplugged")
+    asked: list[tuple[int, Path | None, str]] = []
+    view.confirm_delete = lambda *args: asked.append(args) or True
+    _select_rows(view, 1)
+
+    _delete(qtbot, view)
+
+    count, other, note = asked[0]
+    assert (count, other) == (1, None)
+    assert "isn't connected" in note
+    assert "next Sync" in note
+    assert _chat_names(a) == ["wa0.jpg", "wa2.jpg", "wa3.jpg"]
+    assert len(_chat_names(tmp_path / "unplugged")) == 4
+
+
+def test_turning_the_other_drive_off_leaves_it_alone(qtbot, tmp_path: Path) -> None:
+    view, a, b = _open_chats(qtbot, tmp_path)
+    view.confirm_delete = lambda *_args: True
+    view.both_check.setChecked(False)
+    _select_rows(view, 0)
+
+    _delete(qtbot, view)
+
+    assert len(_chat_names(a)) == 3
+    assert len(_chat_names(b)) == 4
+
+
+def test_space_in_the_preview_selects_and_the_choice_survives(qtbot, tmp_path: Path) -> None:
+    view, _a, _b = _open_chats(qtbot, tmp_path)
+    view._open_preview(0)
+    qtbot.keyClick(view.preview_widget, Qt.Key.Key_Space)
+    qtbot.keyClick(view.preview_widget, Qt.Key.Key_Right)
+    assert not view.preview_select_btn.isChecked()
+    qtbot.keyClick(view.preview_widget, Qt.Key.Key_Right)
+    qtbot.keyClick(view.preview_widget, Qt.Key.Key_Space)
+    assert view.preview_select_btn.isChecked()
+    assert "2 selected" in view.preview_select_btn.text()
+    qtbot.keyClick(view.preview_widget, Qt.Key.Key_Escape)
+
+    assert [e.path.name for e in view.selected_entries()] == ["wa0.jpg", "wa2.jpg"]
+    qtbot.wait(200)
+
+
+def test_double_click_keeps_the_selection(qtbot, tmp_path: Path) -> None:
+    view, _a, _b = _open_chats(qtbot, tmp_path)
+    view.widget.resize(1000, 700)
+    view.widget.show()
+    qtbot.wait(100)
+    _select_rows(view, 0, 1)
+    where = view.list_view.visualRect(view.model.index(3)).center()
+    port = view.list_view.viewport()
+
+    qtbot.mouseClick(port, Qt.MouseButton.LeftButton, pos=where)
+    assert [e.path.name for e in view.selected_entries()] == ["wa3.jpg"]
+    view.list_view.clearSelection()
+    _select_rows(view, 0, 1)
+    qtbot.mousePress(port, Qt.MouseButton.LeftButton, pos=where)
+    qtbot.mouseRelease(port, Qt.MouseButton.LeftButton, pos=where)
+    qtbot.mouseDClick(port, Qt.MouseButton.LeftButton, pos=where)
+    qtbot.wait(200)
+
+    assert [e.path.name for e in view.selected_entries()] == ["wa0.jpg", "wa1.jpg"]
+
+
+def test_the_other_drive_is_taken_from_sync(qtbot, tmp_path: Path) -> None:
+    a, b = _two_drives(tmp_path)
+    view = _make_view(qtbot, tmp_path)
+    view._store.set(SettingsKey.LAST_SYNC_ROOT_A, str(a))
+    view._store.set(SettingsKey.LAST_SYNC_ROOT_B, str(b))
+
+    assert view._stored_other_root(str(a)) == str(b)
+    assert view._stored_other_root(str(b)) == str(a)
+    view._store.set(SettingsKey.GALLERY_OTHER_ROOT, str(tmp_path / "c"))
+    assert view._stored_other_root(str(tmp_path / "c")) == ""
+
+
+def test_emptied_folder_leaves_no_tree_entry_selected(qtbot, tmp_path: Path) -> None:
+    view, a, _b = _open_chats(qtbot, tmp_path)
+    view.confirm_delete = lambda *_args: True
+    view.list_view.selectAll()
+
+    _delete(qtbot, view)
+
+    assert _chat_names(a) == []
+    assert view.model.rowCount() == 0
+    assert view.tree.currentItem() is None
+
+
+def test_thumbnails_keep_their_proportions(qtbot, tmp_path: Path) -> None:
+    root = tmp_path / "library"
+    (root / "2023" / "01").mkdir(parents=True)
+    Image.new("RGB", (400, 200)).save(root / "2023" / "01" / "wide.jpg")
+    view = _make_view(qtbot, tmp_path)
+    _load(qtbot, view, root)
+    qtbot.waitUntil(lambda: view.model.rows()[0].icon is not None, timeout=8000)
+
+    icon = view.model.rows()[0].icon
+    size = icon.actualSize(QSize(160, 160))
+
+    assert (size.width(), size.height()) == (160, 80)
+
+
+def test_preview_never_shows_one_photo_under_the_name_of_another(qtbot, tmp_path: Path) -> None:
+    view, a, _b = _open_chats(qtbot, tmp_path)
+    (a / "Chats" / "WhatsApp" / "2026" / "wa9.mp4").write_bytes(b"stub-video")
+    _select_node(qtbot, view, GalleryNode.for_folder("Chats/WhatsApp/2026"))
+    view.sort_combo.setCurrentIndex(1)  # by name, so the video comes last
+    view._open_preview(0)
+    qtbot.waitUntil(lambda: not view.preview_image.pixmap().isNull(), timeout=8000)
+
+    view._preview_next()
+
+    assert view.preview_image.pixmap().isNull()
+    assert view.preview_image.text() == "Loading…"
+    qtbot.waitUntil(lambda: not view.preview_image.pixmap().isNull(), timeout=8000)
+    view._show_preview_at(4)
+    assert view.preview_image.text().startswith("Video")
+
+
+def test_selected_photos_are_marked(qtbot, tmp_path: Path) -> None:
+    view, _a, _b = _open_chats(qtbot, tmp_path)
+    view.widget.resize(1000, 700)
+    view.widget.show()
+    qtbot.wait(100)
+
+    def corner(row: int) -> str:
+        rect = view.list_view.visualRect(view.model.index(row))
+        image = view.list_view.viewport().grab().toImage()
+        return image.pixelColor(rect.left() + 2, rect.top() + 2).name()
+
+    before = corner(0)
+    _select_rows(view, 0)
+
+    assert corner(0) == view.list_view.palette().highlight().color().name()
+    assert corner(1) == before != corner(0)

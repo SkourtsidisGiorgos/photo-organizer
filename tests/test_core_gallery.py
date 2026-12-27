@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from photorganizer.core import gallery
+from photorganizer.core import gallery, index
 from photorganizer.models import MediaKind
 
 
@@ -180,3 +180,69 @@ def test_gallery_node_factories_and_equality() -> None:
     assert gallery.GalleryNode.unorganized() == gallery.GalleryNode(kind="unorganized")
     # Hashable, so usable as e.g. a dict key / Qt item data round trip.
     hash(gallery.GalleryNode.all())
+
+
+# --- Folders outside the YEAR/MM albums ---------------------------------------------------
+
+
+def test_folders_outside_the_albums_are_listed_with_their_subfolders(library: Path) -> None:
+    _jpeg(library / "Chats" / "WhatsApp" / "2025" / "one.jpg")
+    _jpeg(library / "Chats" / "WhatsApp" / "2026" / "two.jpg")
+    _jpeg(library / "Chats" / "Viber" / "2026" / "three.jpg")
+    _jpeg(library / "2022" / "05" / "holiday" / "beach.jpg")
+
+    tree = gallery.build_tree(library)
+
+    assert [(f.path, f.count) for f in tree.folders] == [
+        ("2022/05/holiday", 1),
+        ("Chats", 3),
+        ("Chats/Viber/2026", 1),
+        ("Chats/WhatsApp", 2),
+        ("Chats/WhatsApp/2025", 1),
+        ("Chats/WhatsApp/2026", 1),
+        ("nested", 1),
+    ]
+    entries = gallery.build_entries(library, gallery.GalleryNode.for_folder("Chats/WhatsApp"))
+    assert {e.path.name for e in entries} == {"one.jpg", "two.jpg"}
+
+
+def test_year_and_month_folders_inside_another_folder_are_not_albums(library: Path) -> None:
+    _jpeg(library / "Screenshots" / "2022" / "05" / "shot.jpg")
+
+    month = gallery.build_entries(library, gallery.GalleryNode.for_month(2022, 5))
+    shots = gallery.build_entries(library, gallery.GalleryNode.for_folder("Screenshots/2022/05"))
+
+    assert {e.path.name for e in month} == {"a.jpg", "b.jpg"}
+    assert {e.path.name for e in shots} == {"shot.jpg"}
+
+
+def test_a_folder_node_leaves_out_the_albums_and_similar_names(library: Path) -> None:
+    _jpeg(library / "2022" / "05" / "holiday" / "beach.jpg")
+    _jpeg(library / "2022" / "06" / "naxos" / "sea.jpg")
+    _jpeg(library / "nested too" / "x.jpg")
+
+    year = gallery.build_entries(library, gallery.GalleryNode.for_folder("2022"))
+    nested = gallery.build_entries(library, gallery.GalleryNode.for_folder("nested"))
+
+    assert {e.path.name for e in year} == {"beach.jpg", "sea.jpg"}
+    assert {e.path.name for e in nested} == {"not_year_month.jpg"}
+
+
+def test_dates_come_from_the_index_when_it_knows_the_file(
+    library: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index.update(library)
+    _jpeg(library / "2022" / "05" / "added_later.jpg")
+    asked: list[str] = []
+    resolve = gallery.resolve_taken_date
+
+    def spy(path: Path):  # type: ignore[no-untyped-def]
+        asked.append(path.name)
+        return resolve(path)
+
+    before = {e.path: e.taken for e in gallery.build_entries(library, gallery.GalleryNode.all())}
+    monkeypatch.setattr(gallery, "resolve_taken_date", spy)
+    after = {e.path: e.taken for e in gallery.build_entries(library, gallery.GalleryNode.all())}
+
+    assert asked == ["added_later.jpg"]
+    assert after == before

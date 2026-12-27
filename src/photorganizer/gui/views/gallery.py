@@ -1,6 +1,8 @@
 """Gallery browser (prompt 08) — browse the library visually by year/month, preview full-size.
 
-Read-only against the library: nothing here ever writes a media file. The sidebar tree is
+The one change it makes to a library is deleting the files the user selected, through
+:mod:`photorganizer.core.remove`: to the trash, and on the other drive too, so the choice has to
+be made only once. The sidebar tree is
 built from :mod:`photorganizer.core.gallery` (the ``YEAR/MM/`` folder structure *is* the
 navigation model — no new database); the center grid is a real ``QListView`` in IconMode
 backed by a small custom :class:`~PySide6.QtCore.QAbstractListModel` (:class:`_GalleryModel`)
@@ -24,14 +26,27 @@ from __future__ import annotations
 
 import calendar
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import humanize
-from PySide6.QtCore import QModelIndex, QObject, QPoint, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QItemSelectionModel,
+    QModelIndex,
+    QObject,
+    QPoint,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import QDesktopServices, QIcon, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QHBoxLayout,
@@ -39,6 +54,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListView,
     QMenu,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -51,10 +67,10 @@ from PySide6.QtWidgets import (
 )
 
 from photorganizer.core import gallery as gallery_core
-from photorganizer.core import thumbnails
+from photorganizer.core import remove, thumbnails
 from photorganizer.core.gallery import GalleryEntry, GalleryNode, GalleryTree
 from photorganizer.gui.views.settings import SettingsKey, SettingsStore
-from photorganizer.gui.widgets import make_header
+from photorganizer.gui.widgets import make_header, mark_variant, picture_icon
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import MediaKind, OperationResult
 
@@ -221,13 +237,37 @@ def _build_model_class() -> type:
 
 
 def _build_grid_view_class() -> type:
-    """Build the ``QListView`` subclass adding Ctrl+wheel zoom and a resize signal."""
+    """Build the ``QListView`` subclass adding Ctrl+wheel zoom, a Delete key and a resize signal.
+
+    Opening a photo with a double-click leaves the selection as it was. Its first click would
+    otherwise replace a selection the user spent time on.
+    """
     from PySide6.QtCore import Signal as _Signal
     from PySide6.QtWidgets import QListView as _QListView
 
     class _GridView(_QListView):
         zoom_requested = _Signal(int)
         viewport_changed = _Signal()
+        delete_requested = _Signal()
+
+        def mousePressEvent(self, event: object) -> None:
+            self._selection_before = self.selectionModel().selection()
+            super().mousePressEvent(event)  # type: ignore[arg-type]
+
+        def mouseDoubleClickEvent(self, event: object) -> None:
+            before = getattr(self, "_selection_before", None)
+            if before is not None:
+                self.selectionModel().select(
+                    before, QItemSelectionModel.SelectionFlag.ClearAndSelect
+                )
+            super().mouseDoubleClickEvent(event)  # type: ignore[arg-type]
+
+        def keyPressEvent(self, event: object) -> None:
+            assert isinstance(event, QKeyEvent)
+            if event.key() == Qt.Key.Key_Delete:
+                self.delete_requested.emit()
+                return
+            super().keyPressEvent(event)
 
         def wheelEvent(self, event: object) -> None:
             from PySide6.QtGui import QWheelEvent
@@ -247,6 +287,41 @@ def _build_grid_view_class() -> type:
     return _GridView
 
 
+def _build_delegate_class() -> type:
+    """Build the item delegate that marks selected photos with a frame and a tick.
+
+    The usual slight tint is easy to miss on a photo, and what is selected here gets deleted.
+    """
+    from PySide6.QtCore import QPersistentModelIndex, QRect
+    from PySide6.QtGui import QPainter, QPen
+    from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
+
+    class _Delegate(QStyledItemDelegate):
+        def paint(
+            self,
+            painter: QPainter,
+            option: QStyleOptionViewItem,
+            index: QModelIndex | QPersistentModelIndex,
+        ) -> None:
+            super().paint(painter, option, index)
+            view: Any = option  # the stubs leave out the fields inherited from QStyleOption
+            if not view.state & QStyle.StateFlag.State_Selected:
+                return
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            color = view.palette.highlight().color()
+            painter.setPen(QPen(color, 4))
+            painter.drawRect(view.rect.adjusted(2, 2, -2, -2))
+            tick = QRect(view.rect.right() - 32, view.rect.top() + 8, 24, 24)
+            painter.setBrush(color)
+            painter.setPen(QPen(Qt.GlobalColor.white, 2))
+            painter.drawEllipse(tick)
+            painter.drawText(tick, Qt.AlignmentFlag.AlignCenter, "✓")
+            painter.restore()
+
+    return _Delegate
+
+
 def _build_preview_widget_class() -> type:
     """Build the preview overlay's key-handling ``QWidget`` subclass."""
     from PySide6.QtCore import Signal as _Signal
@@ -256,10 +331,14 @@ def _build_preview_widget_class() -> type:
         next_requested = _Signal()
         prev_requested = _Signal()
         close_requested = _Signal()
+        select_requested = _Signal()
 
         def keyPressEvent(self, event: object) -> None:
             assert isinstance(event, QKeyEvent)
             key = event.key()
+            if key == Qt.Key.Key_Space:
+                self.select_requested.emit()
+                return
             if key == Qt.Key.Key_Escape:
                 self.close_requested.emit()
                 return
@@ -287,6 +366,8 @@ class _GallerySignals(QObject):
     entries_loaded = Signal()
     #: Emitted after each batch of visible thumbnails finishes decoding.
     thumbnails_loaded = Signal()
+    #: Emitted once deleting the selected files, or undoing that, has ended.
+    delete_finished = Signal()
 
 
 class GalleryView:
@@ -308,6 +389,10 @@ class GalleryView:
         self._current_node: GalleryNode | None = None
         self._preview_open = False
         self._preview_row = -1
+        self._delete_worker: Worker | None = None
+        self._last_delete: tuple[Path, remove.RemoveReport] | None = None
+        #: Test seam: ``(file count, other drive's folder or None, note) -> go ahead``.
+        self.confirm_delete: Callable[[int, Path | None, str], bool] = self._confirm_delete_dialog
 
         stored_thumb_size = store.get_int(SettingsKey.GALLERY_THUMB_SIZE) or _DEFAULT_THUMB_SIZE
         self.thumb_size = min(max(stored_thumb_size, _MIN_THUMB_SIZE), _MAX_THUMB_SIZE)
@@ -325,7 +410,10 @@ class GalleryView:
         page_layout.setSpacing(10)
 
         page_layout.addWidget(
-            make_header("Gallery", "Browse your library by year and month. Read-only.")
+            make_header(
+                "Gallery",
+                "Browse your library, and delete what you don't want to keep from both drives.",
+            )
         )
 
         root_row = QHBoxLayout()
@@ -397,7 +485,12 @@ class GalleryView:
         self.list_view.setSpacing(8)
         self.list_view.setIconSize(QSize(self.thumb_size, self.thumb_size))
         self.list_view.setModel(self.model)
+        self._delegate = _build_delegate_class()(self.list_view)
+        self.list_view.setItemDelegate(self._delegate)
         self.list_view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.list_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.list_view.selectionModel().selectionChanged.connect(self._update_selection)
+        self.list_view.delete_requested.connect(self._on_delete)
         self.list_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list_view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.list_view.activated.connect(self._on_activate)
@@ -412,6 +505,41 @@ class GalleryView:
         self.status_label = QLabel("Load a library folder to begin.")
         self.status_label.setWordWrap(True)
         right_layout.addWidget(self.status_label)
+
+        both_row = QHBoxLayout()
+        self.both_check = QCheckBox("Also delete from the other drive:")
+        self.both_check.setToolTip(
+            "Deletes the same file there too, if it is in the same folder and has the same content."
+        )
+        self.both_check.setChecked(store.get_bool(SettingsKey.GALLERY_DELETE_ON_BOTH))
+        self.both_check.toggled.connect(
+            lambda on: store.set(SettingsKey.GALLERY_DELETE_ON_BOTH, bool(on))
+        )
+        self.other_edit = QLineEdit(self._stored_other_root(self.root_edit.text()))
+        self.other_edit.setPlaceholderText("The same library folder on the other drive")
+        self.other_edit.editingFinished.connect(self._store_other_root)
+        other_btn = QPushButton("Browse…")
+        other_btn.clicked.connect(self._on_browse_other)
+        both_row.addWidget(self.both_check)
+        both_row.addWidget(self.other_edit, 1)
+        both_row.addWidget(other_btn)
+        right_layout.addLayout(both_row)
+
+        delete_row = QHBoxLayout()
+        self.selection_label = QLabel("")
+        self.select_all_btn = QPushButton("Select all")
+        self.select_all_btn.clicked.connect(self.list_view.selectAll)
+        self.delete_btn = QPushButton("Delete selected…")
+        self.delete_btn.clicked.connect(self._on_delete)
+        mark_variant(self.delete_btn, "danger")
+        self.undo_btn = QPushButton("Undo")
+        self.undo_btn.clicked.connect(self._on_undo)
+        self.undo_btn.setVisible(False)
+        delete_row.addWidget(self.selection_label, 1)
+        delete_row.addWidget(self.undo_btn)
+        delete_row.addWidget(self.select_all_btn)
+        delete_row.addWidget(self.delete_btn)
+        right_layout.addLayout(delete_row)
 
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 1)
@@ -429,6 +557,12 @@ class GalleryView:
         close_btn.clicked.connect(self._close_preview)
         preview_top.addWidget(close_btn)
         preview_top.addStretch(1)
+        self.preview_select_btn = QPushButton()
+        self.preview_select_btn.setCheckable(True)
+        # Space belongs to the preview: a focused button would swallow it, and the arrow keys.
+        self.preview_select_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.preview_select_btn.clicked.connect(self._toggle_preview_selection)
+        preview_top.addWidget(self.preview_select_btn)
         preview_layout.addLayout(preview_top)
 
         self.preview_image = QLabel()
@@ -457,6 +591,7 @@ class GalleryView:
         self.preview_widget.next_requested.connect(self._preview_next)
         self.preview_widget.prev_requested.connect(self._preview_prev)
         self.preview_widget.close_requested.connect(self._close_preview)
+        self.preview_widget.select_requested.connect(self._toggle_preview_selection)
 
         self.stack = QStackedWidget()
         self.stack.addWidget(page)
@@ -471,6 +606,7 @@ class GalleryView:
         self._thumb_timer.setSingleShot(True)
         self._thumb_timer.setInterval(_THUMB_LOAD_DEBOUNCE_MS)
         self._thumb_timer.timeout.connect(self._load_visible_thumbnails)
+        self._update_selection()
 
     # --- Root loading -----------------------------------------------------------------------
 
@@ -490,6 +626,7 @@ class GalleryView:
         root = Path(text)
         self._store.set(SettingsKey.LAST_GALLERY_ROOT, text)
         self._root = root
+        self.other_edit.setText(self._stored_other_root(text))
         self.status_label.setText("Loading library tree…")
         self.tree.clear()
         self.model.set_rows([])
@@ -551,11 +688,55 @@ class GalleryView:
                 year_item.addChild(month_item)
             self.tree.addTopLevelItem(year_item)
 
-        unorganized_item = QTreeWidgetItem([f"Unorganized ({tree.unorganized_count})"])
-        unorganized_item.setData(0, _TREE_NODE_ROLE, GalleryNode.unorganized())
-        self.tree.addTopLevelItem(unorganized_item)
+        other_item = QTreeWidgetItem([f"Other folders ({tree.unorganized_count})"])
+        other_item.setData(0, _TREE_NODE_ROLE, GalleryNode.unorganized())
+        self.tree.addTopLevelItem(other_item)
+        items: dict[str, QTreeWidgetItem] = {}
+        for folder in tree.folders:
+            above = folder.path
+            while above and above not in items:
+                above = above.rpartition("/")[0]
+            name = folder.path[len(above) :].lstrip("/")
+            folder_item = QTreeWidgetItem([f"{name} ({folder.count})"])
+            folder_item.setToolTip(0, folder.path)
+            folder_item.setData(0, _TREE_NODE_ROLE, GalleryNode.for_folder(folder.path))
+            (items[above] if above else other_item).addChild(folder_item)
+            items[folder.path] = folder_item
+        other_item.setExpanded(True)
 
         self.tree.setCurrentItem(all_item)
+
+    def _refresh_tree(self) -> None:
+        """Count the library again after a change, without reloading the grid."""
+        root, node = self._root, self._current_node
+        if root is None:
+            return
+        captured: list[GalleryTree] = []
+
+        def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
+            captured.append(gallery_core.build_tree(root))
+            return OperationResult(processed=1)
+
+        def on_done(_result: object) -> None:
+            if self._root != root or self._current_node != node or not captured:
+                return
+            self._tree = captured[0]
+            with QSignalBlocker(self.tree):
+                self._populate_tree()
+                self.tree.setCurrentIndex(QModelIndex())  # stays so if that folder is empty now
+                for item in self.tree.findItems(
+                    "", Qt.MatchFlag.MatchContains | Qt.MatchFlag.MatchRecursive
+                ):
+                    if item.data(0, _TREE_NODE_ROLE) == node:
+                        self.tree.setCurrentItem(item)
+            self.signals.tree_loaded.emit()
+
+        def on_failed(message: str) -> None:
+            logger.warning("Could not count the library again: %s", message)
+
+        worker = Worker(job, QtProgressReporter(), background=True)
+        worker.deliver_to(self.widget, on_done, on_failed)
+        worker.start()
 
     def _on_tree_selection_changed(
         self, current: QTreeWidgetItem | None, _previous: QTreeWidgetItem | None
@@ -647,8 +828,183 @@ class GalleryView:
             self.status_label.setText(f"{total} file(s).")
         else:
             self.status_label.setText(f"{shown} of {total} file(s) match the filter.")
+        self._update_selection()  # new rows start unselected, and Qt doesn't signal that
         self._schedule_thumbnail_load()
         self.signals.entries_loaded.emit()
+
+    # --- Select / delete ------------------------------------------------------------------------
+
+    def selected_entries(self) -> list[GalleryEntry]:
+        """The files selected in the grid, in grid order."""
+        rows = sorted(i.row() for i in self.list_view.selectionModel().selectedIndexes())
+        found = (self.model.entry_at(row) for row in rows)
+        return [g.entry for g in found if g is not None]
+
+    def _update_selection(self, *_args: object) -> None:
+        chosen = self.selected_entries()
+        if chosen:
+            size = humanize.naturalsize(sum(e.size for e in chosen))
+            self.selection_label.setText(f"{len(chosen)} selected ({size})")
+        else:
+            self.selection_label.setText(
+                "Select with a click, Ctrl+click, Shift+click, or by dragging a box."
+            )
+        self.delete_btn.setEnabled(bool(chosen) and self._delete_worker is None)
+        self.undo_btn.setEnabled(self._delete_worker is None)
+
+    def _stored_other_root(self, root: str) -> str:
+        """The other drive's folder for ``root``: its partner in Sync, or the last one used here."""
+        pair = [
+            self._store.get_str(SettingsKey.LAST_SYNC_ROOT_A),
+            self._store.get_str(SettingsKey.LAST_SYNC_ROOT_B),
+        ]
+        if root and root in pair:
+            partner = pair[1 - pair.index(root)]
+            if partner and partner != root:
+                return partner
+        stored = self._store.get_str(SettingsKey.GALLERY_OTHER_ROOT)
+        return stored if stored != root else ""
+
+    def _store_other_root(self) -> None:
+        self._store.set(SettingsKey.GALLERY_OTHER_ROOT, self.other_edit.text().strip())
+
+    def _on_browse_other(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self.stack, "Select the library folder on the other drive", self.other_edit.text()
+        )
+        if chosen:
+            self.other_edit.setText(chosen)
+            self._store_other_root()
+
+    def _confirm_delete_dialog(self, count: int, other: Path | None, note: str) -> bool:
+        where = f"{self._root}" + (f"\nand {other}" if other is not None else "")
+        text = f"Move {count} file(s) to the trash?\n\nFrom {where}\n\nYou can undo this."
+        reply = QMessageBox.question(
+            self.widget,
+            "Confirm deletion",
+            f"{text}\n\n{note}" if note else text,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _on_delete(self) -> None:
+        root = self._root
+        paths = [e.path for e in self.selected_entries()]
+        if root is None or not paths or self._delete_worker is not None:
+            return
+        other: Path | None = None
+        note = ""
+        if self.both_check.isChecked():
+            text = self.other_edit.text().strip()
+            other = Path(text) if text else None
+            if other is None or not other.is_dir():
+                note = (
+                    ("No folder is set for the other drive" if other is None else "The other drive")
+                    + (", " if other is None else f" isn't connected ({other}), ")
+                    + "so these files are deleted here only. The next Sync lists them under "
+                    "“Deleted” and can delete them there too."
+                )
+                other = None
+        if not self.confirm_delete(len(paths), other, note):
+            logger.info("Deletion cancelled by user.")
+            return
+
+        captured: list[remove.RemoveReport] = []
+
+        def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
+            captured.append(remove.delete_selected(root, paths, other_root=other, reporter=rep))
+            return OperationResult(processed=len(captured[0].library.deleted))
+
+        def on_done(_result: object) -> None:
+            report = captured[0]
+            self._last_delete = (root, report)
+            self.undo_btn.setVisible(bool(report.library.deleted))
+            if self._root == root:
+                gone = set(report.library.deleted)
+                self._all_entries = [g for g in self._all_entries if g.entry.path not in gone]
+                self._apply_filter_and_sort()
+                self._refresh_tree()
+            self._finish_delete(self._describe(report))
+
+        self._start_delete_worker(job, on_done, "Deleting…")
+
+    @staticmethod
+    def _describe(report: remove.RemoveReport) -> str:
+        parts = [f"Deleted {len(report.library.deleted)} file(s)"]
+        if report.other is not None:
+            parts[0] += f" here and {len(report.other.deleted)} on the other drive"
+        failed = len(report.library.failed) + len(report.other.failed if report.other else [])
+        if failed:
+            parts.append(f"{failed} could not be deleted, see the log")
+        if report.not_on_other:
+            parts.append(f"{len(report.not_on_other)} not found on the other drive")
+        if report.different_on_other:
+            parts.append(
+                f"{len(report.different_on_other)} kept on the other drive because "
+                "the content there is different"
+            )
+        return "; ".join(parts) + "."
+
+    def _on_undo(self) -> None:
+        if self._last_delete is None or self._delete_worker is not None:
+            return
+        root, report = self._last_delete
+        captured: list[tuple[int, int]] = []
+
+        def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
+            restored = remove.undo(report, reporter=rep)
+            captured.append((restored.restored, restored.failed))
+            return OperationResult(processed=restored.restored, failed=restored.failed)
+
+        def on_done(_result: object) -> None:
+            restored, failed = captured[0]
+            if not failed:  # else keep the button, so it can be tried again
+                self._last_delete = None
+                self.undo_btn.setVisible(False)
+            if self._root == root and self._current_node is not None:
+                self._load_node(self._current_node)
+                self._refresh_tree()
+            self._finish_delete(
+                f"Restored {restored} file(s)" + (f", {failed} failed." if failed else ".")
+            )
+
+        self._start_delete_worker(job, on_done, "Restoring…")
+
+    def _start_delete_worker(
+        self,
+        job: Callable[[QtProgressReporter, CancelToken], OperationResult],
+        on_done: Callable[[object], None],
+        status: str,
+    ) -> None:
+        total = 0
+
+        def on_started(files: int, _size: int) -> None:
+            nonlocal total
+            total = files
+            self._shell.set_progress(0, max(files, 1))
+
+        worker = Worker(job, QtProgressReporter())
+        self._delete_worker = worker
+        worker.deliver_to(
+            self.widget,
+            on_done,
+            lambda message: self._finish_delete(f"Failed: {message}"),
+            on_started=on_started,
+            on_progress=lambda files, _size: self._shell.set_progress(files, max(total, 1)),
+        )
+        self._update_selection()
+        self._shell.set_status(status)
+        worker.start()
+
+    def _finish_delete(self, message: str) -> None:
+        self._delete_worker = None
+        self._shell.clear_progress()
+        self._shell.set_status("Done")
+        self._update_selection()
+        logger.info(message)
+        self.selection_label.setText(message)
+        self.signals.delete_finished.emit()
 
     # --- Thumbnail size / zoom ------------------------------------------------------------------
 
@@ -733,7 +1089,7 @@ class GalleryView:
                     continue
                 thumb = captured.get(grid_entry.entry.path)
                 if thumb is not None:
-                    self.model.set_icon(row, QIcon(str(thumb.path)))
+                    self.model.set_icon(row, picture_icon(thumb.path))
             self.signals.thumbnails_loaded.emit()
 
         def on_failed(message: str) -> None:
@@ -802,11 +1158,27 @@ class GalleryView:
         self._preview_row = max(self._preview_row - 1, 0)
         self._show_preview_at(self._preview_row)
 
+    def _toggle_preview_selection(self, *_args: object) -> None:
+        self.list_view.selectionModel().select(
+            self.model.index(self._preview_row), QItemSelectionModel.SelectionFlag.Toggle
+        )
+        self._show_preview_selection()
+
+    def _show_preview_selection(self) -> None:
+        selection = self.list_view.selectionModel()
+        chosen = selection.isSelected(self.model.index(self._preview_row))
+        self.preview_select_btn.setChecked(chosen)
+        self.preview_select_btn.setText(
+            f"{'✓ Selected' if chosen else 'Select'} (Space)  —  "
+            f"{len(selection.selectedIndexes())} selected"
+        )
+
     def _show_preview_at(self, row: int) -> None:
         grid_entry = self.model.entry_at(row)
         root = self._root
         if grid_entry is None or root is None:
             return
+        self._show_preview_selection()
         entry = grid_entry.entry
         is_video = entry.kind is MediaKind.VIDEO
         self.preview_player_btn.setVisible(is_video)
@@ -829,8 +1201,9 @@ class GalleryView:
 
         if is_video:
             self.preview_image.setText("Video — use 'Open in system player' below.")
-            self.preview_image.setPixmap(QIcon().pixmap(QSize(1, 1)))
             return
+        # The previous photo must not stay up under this one's name: Space selects by name.
+        self.preview_image.setText("Loading…")
 
         captured: list[thumbnails.Thumbnail] = []
 
@@ -849,6 +1222,8 @@ class GalleryView:
             if worker in self._thumb_workers:
                 self._thumb_workers.remove(worker)
             logger.warning("Preview decode failed for %s: %s", entry.path, message)
+            if self._preview_row == row and self._preview_open:
+                self.preview_image.setText("Could not load preview.")
 
         worker = Worker(job, QtProgressReporter(), background=True)
         self._thumb_workers.append(worker)

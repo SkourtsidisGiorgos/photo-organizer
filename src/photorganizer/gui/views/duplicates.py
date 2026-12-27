@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 
 import humanize
 from PySide6.QtCore import QObject, QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QIcon
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QTableWidget
 
 from photorganizer.core import thumbnails
@@ -40,6 +40,7 @@ from photorganizer.core.dedupe import (
     choose_keeper,
 )
 from photorganizer.gui.views.settings import SettingsKey, SettingsStore
+from photorganizer.gui.widgets import picture_icon
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import OperationResult
 
@@ -428,7 +429,7 @@ class DuplicatesReviewSection:
             thumb_item = QTableWidgetItem()
             cached = self._thumbnail_paths.get(row)
             if cached is not None:
-                thumb_item.setIcon(QIcon(str(cached)))
+                thumb_item.setIcon(picture_icon(cached))
             self.table.setItem(row, _COL_THUMB, thumb_item)
 
             name = member.path.name
@@ -477,7 +478,7 @@ class DuplicatesReviewSection:
             for i, path in captured.items():
                 item = self.table.item(i, _COL_THUMB)
                 if item is not None:
-                    item.setIcon(QIcon(str(path)))
+                    item.setIcon(picture_icon(path))
             self.signals.thumbnails_loaded.emit(row)
 
         def on_failed(message: str) -> None:

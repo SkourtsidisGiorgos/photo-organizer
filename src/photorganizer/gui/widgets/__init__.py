@@ -9,6 +9,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
+    from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QPushButton, QTableWidget, QWidget
 
 
@@ -30,6 +33,16 @@ def make_header(title: str, subtitle: str) -> QWidget:
     layout.addWidget(title_label)
     layout.addWidget(subtitle_label)
     return widget
+
+
+def picture_icon(path: Path) -> QIcon:
+    """An icon showing the picture at ``path`` in its own proportions.
+
+    Not ``QIcon(str(path))``: Qt 6.11 stretches a picture loaded that way to a square.
+    """
+    from PySide6.QtGui import QIcon, QPixmap
+
+    return QIcon(QPixmap(str(path)))
 
 
 def mark_variant(button: QPushButton, variant: str) -> None:

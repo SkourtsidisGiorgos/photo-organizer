@@ -501,12 +501,15 @@ def index_exists(root: Path) -> bool:
     return (root / _INDEX_FILENAME).exists()
 
 
-def digest_lookup(root: Path) -> Callable[[Path], str | None]:
-    """A cheap ``path -> hex digest`` function backed by the index; never hashes anything.
+def checksum(path: Path) -> str:
+    """Read a file and return its checksum as the index records it, in hex."""
+    return _hash_file(path).hex()
+
+
+def entry_lookup(root: Path) -> Callable[[Path], IndexEntry | None]:
+    """A cheap ``path -> index record`` function; never reads a file's content.
 
     Returns ``None`` for files the index doesn't know or that changed since they were indexed.
-    Destructive operations pass this to the trash so its manifest records *which* content was
-    deleted, letting a later sync tell a deliberate deletion from a lost file.
     """
     known: dict[str, IndexEntry] = {}
     if index_exists(root):
@@ -516,7 +519,7 @@ def digest_lookup(root: Path) -> Callable[[Path], str | None]:
         except (sqlite3.Error, ValueError) as exc:
             logger.warning("Cannot read index at %s: %s", root / _INDEX_FILENAME, exc)
 
-    def lookup(path: Path) -> str | None:
+    def lookup(path: Path) -> IndexEntry | None:
         try:
             entry = known.get(path.relative_to(root).as_posix())
             if entry is None:
@@ -526,7 +529,22 @@ def digest_lookup(root: Path) -> Callable[[Path], str | None]:
             return None
         if stat.st_size != entry.size or stat.st_mtime_ns != entry.mtime_ns:
             return None
-        return entry.digest.hex()
+        return entry
+
+    return lookup
+
+
+def digest_lookup(root: Path) -> Callable[[Path], str | None]:
+    """A cheap ``path -> hex digest`` function, with the limits of :func:`entry_lookup`.
+
+    Destructive operations pass this to the trash so its manifest records *which* content was
+    deleted, letting a later sync tell a deliberate deletion from a lost file.
+    """
+    find = entry_lookup(root)
+
+    def lookup(path: Path) -> str | None:
+        entry = find(path)
+        return entry.digest.hex() if entry is not None else None
 
     return lookup
 

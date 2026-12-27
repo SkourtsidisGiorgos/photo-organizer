@@ -6,15 +6,17 @@ file by its *actual* parent folder read as ``YEAR/MM``. This is deliberately dif
 actual folder against the folder its *resolved capture date* says it should be in, to flag
 mistakes. Here there is no "should be" — whatever ``YEAR/MM`` folder a file actually sits in
 *is* its album, because the gallery is a browser, not an auditor. A file that doesn't sit
-exactly two folders deep in a ``YEAR/MM`` shape (loose files at the library root, or nested
-some other way) is simply not part of any year/month album — it lands in the "Unorganized"
-bucket instead, so nothing in the library is invisible from the gallery.
+exactly two folders deep in a ``YEAR/MM`` shape (loose files at the library root, or folders
+such as ``Chats/WhatsApp`` or ``2024/12/holiday``) is not part of any year/month album. All of
+those together are the "unorganized" node, and each such folder is a node of its own, so nothing
+in the library is invisible from the gallery.
 
 Building the year/month tree (:func:`build_tree`) is cheap (one stat-walk, no EXIF reads).
 Building the entries for a single node (:func:`build_entries`) resolves each file's capture
-date too (via ``core/dates.py``, one EXIF/exiftool read per file) because the gallery grid
-needs it both for the default sort and for the preview/tooltip's "Taken" field — so this step
-is the slow one and is meant to run on a worker thread, with cooperative cancellation.
+date too because the gallery grid needs it both for the default sort and for the
+preview/tooltip's "Taken" field. The index already knows it for files it has seen; for the others
+it takes one EXIF/exiftool read per file (via ``core/dates.py``). So this step is the slow one and
+is meant to run on a worker thread, with cooperative cancellation.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from photorganizer.core.dates import resolve_taken_date
+from photorganizer.core.index import entry_lookup
 from photorganizer.core.scan import scan
 from photorganizer.models import DateSource, MediaKind
 
@@ -37,7 +40,7 @@ _YEAR_RE = re.compile(r"^\d{4}$")
 _MONTH_RE = re.compile(r"^(0[1-9]|1[0-2])$")
 
 #: Which slice of the library a :class:`GalleryNode` selects.
-NodeKind = Literal["all", "year", "month", "unorganized"]
+NodeKind = Literal["all", "year", "month", "unorganized", "folder"]
 
 #: How :func:`sort_entries` orders a node's files.
 SortBy = Literal["taken", "filename"]
@@ -54,6 +57,8 @@ class GalleryNode:
     kind: NodeKind
     year: int | None = None
     month: int | None = None
+    #: For a "folder" node: the folder relative to the library, ``/``-separated.
+    folder: str | None = None
 
     @staticmethod
     def all() -> GalleryNode:
@@ -70,6 +75,10 @@ class GalleryNode:
     @staticmethod
     def unorganized() -> GalleryNode:
         return GalleryNode(kind="unorganized")
+
+    @staticmethod
+    def for_folder(folder: str) -> GalleryNode:
+        return GalleryNode(kind="folder", folder=folder)
 
 
 @dataclass(slots=True)
@@ -92,6 +101,15 @@ class YearSummary:
 
 
 @dataclass(slots=True)
+class FolderSummary:
+    """A folder outside the ``YEAR/MM`` albums, counted with everything below it."""
+
+    path: str
+    count: int = 0
+    bytes: int = 0
+
+
+@dataclass(slots=True)
 class GalleryTree:
     """Per-year/month counts of the whole library, built from its folder structure."""
 
@@ -100,6 +118,8 @@ class GalleryTree:
     years: list[YearSummary] = field(default_factory=list)
     unorganized_count: int = 0
     unorganized_bytes: int = 0
+    #: The folders the unorganized files are in, each parent before its subfolders.
+    folders: list[FolderSummary] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,23 +136,49 @@ class GalleryEntry:
 def _year_month(relative: PurePosixPath) -> tuple[int, int] | None:
     """The ``(year, month)`` a file's *actual* parent folder reads as, or ``None``."""
     parts = relative.parent.parts
-    if len(parts) < 2:
+    if len(parts) != 2:
         return None
-    year_part, month_part = parts[-2], parts[-1]
+    year_part, month_part = parts
     if not (_YEAR_RE.match(year_part) and _MONTH_RE.match(month_part)):
         return None
     return int(year_part), int(month_part)
 
 
-def _matches(node: GalleryNode, year_month: tuple[int, int] | None) -> bool:
+def _matches(node: GalleryNode, relative: PurePosixPath) -> bool:
+    year_month = _year_month(relative)
     if node.kind == "all":
         return True
     if node.kind == "unorganized":
         return year_month is None
+    if node.kind == "folder":
+        return year_month is None and relative.is_relative_to(node.folder or "")
     if node.kind == "year":
         return year_month is not None and year_month[0] == node.year
     # "month"
     return year_month is not None and year_month == (node.year, node.month)
+
+
+def _summarize_folders(files: list[tuple[PurePosixPath, int]]) -> list[FolderSummary]:
+    """The folders worth showing: those that hold files, and those that hold several of these.
+
+    A folder whose only content is one other folder would just be an extra click.
+    """
+    totals: dict[PurePosixPath, FolderSummary] = {}
+    subfolders: dict[PurePosixPath, set[PurePosixPath]] = {}
+    direct: set[PurePosixPath] = set()
+    for relative, size in files:
+        direct.add(relative.parent)
+        for folder in relative.parents:
+            summary = totals.setdefault(folder, FolderSummary(folder.as_posix()))
+            summary.count += 1
+            summary.bytes += size
+            subfolders.setdefault(folder.parent, set()).add(folder)
+    root = PurePosixPath()
+    return [
+        totals[folder]
+        for folder in sorted(totals, key=lambda f: f.parts)
+        if folder != root and (folder in direct or len(subfolders.get(folder, ())) > 1)
+    ]
 
 
 def _require_root(root: Path) -> None:
@@ -150,6 +196,7 @@ def build_tree(root: Path) -> GalleryTree:
     _require_root(root)
     tree = GalleryTree()
     by_year: dict[int, dict[int, MonthSummary]] = {}
+    elsewhere: list[tuple[PurePosixPath, int]] = []
     for media in scan(root):
         relative = PurePosixPath(media.path.relative_to(root).as_posix())
         tree.total_count += 1
@@ -158,6 +205,7 @@ def build_tree(root: Path) -> GalleryTree:
         if year_month is None:
             tree.unorganized_count += 1
             tree.unorganized_bytes += media.size
+            elsewhere.append((relative, media.size))
             continue
         year, month = year_month
         months = by_year.setdefault(year, {})
@@ -176,6 +224,7 @@ def build_tree(root: Path) -> GalleryTree:
             )
         )
     tree.years.sort(key=lambda y: y.year, reverse=True)
+    tree.folders = _summarize_folders(elsewhere)
     return tree
 
 
@@ -187,7 +236,7 @@ def build_entries(
 ) -> list[GalleryEntry]:
     """Every file selected by ``node``, with its capture date resolved.
 
-    This is the slow step (one EXIF/exiftool read per file via ``core/dates.py``) — meant to
+    This is the slow step (one EXIF/exiftool read for each file not in the index) — meant to
     run on a worker thread. ``is_cancelled`` is polled between files for cooperative
     cancellation (e.g. the user switched to a different month before this finished); a
     cancelled run simply returns whatever it gathered so far.
@@ -195,21 +244,25 @@ def build_entries(
     _require_root(root)
     cancelled = is_cancelled or (lambda: False)
     out: list[GalleryEntry] = []
+    indexed = entry_lookup(root)
     for media in scan(root):
         if cancelled():
             break
-        relative = PurePosixPath(media.path.relative_to(root).as_posix())
-        year_month = _year_month(relative)
-        if not _matches(node, year_month):
+        if not _matches(node, PurePosixPath(media.path.relative_to(root).as_posix())):
             continue
-        date_result = resolve_taken_date(media.path)
+        record = indexed(media.path)
+        if record is not None and record.date_source is not None:
+            taken, source = record.taken_at, record.date_source
+        else:
+            date_result = resolve_taken_date(media.path)
+            taken, source = date_result.taken, date_result.source
         out.append(
             GalleryEntry(
                 path=media.path,
                 kind=media.kind,
                 size=media.size,
-                taken=date_result.taken,
-                date_source=date_result.source,
+                taken=taken,
+                date_source=source,
             )
         )
     return out
