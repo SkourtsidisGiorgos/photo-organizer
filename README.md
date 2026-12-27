@@ -4,28 +4,33 @@ A CLI and desktop app for organizing, cleaning, and converting your photo collec
 media into `YEAR/MM/` folders by capture date and provides tools to clean duplicates, convert
 RAW files, and manage your collection.
 
-![Photo Organizer Screenshot](resources/screenshot.png)
-
 ## Features
 
-- **Organize**: Automatically sort photos/videos into `YEAR/MM/` folders based on EXIF capture date
-  (falls back to file modification date when EXIF is unavailable)
-- **Clean**: Remove duplicate photos, delete small images, and clean up redundant JPGs when you
-  have the RAW file
+- **Import**: Copy new photos from a phone, camera, or SD card into your library, skip what is
+  already there, and tell you whether the card can be formatted
+- **Organize**: Automatically sort photos/videos into `YEAR/MM/` folders by capture date
+- **Sync**: Keep the same library on two drives, so either one is a full backup
+- **Check**: Find files that have silently changed on disk (bitrot), and restore them from the
+  other drive
+- **Clean**: Remove duplicate photos, blurry or tiny images, and redundant JPGs when you have the
+  RAW file. Everything goes to a trash folder first and can be restored
 - **Convert**: Transform RAW/DNG files to high-quality JPG with configurable quality settings
 - **Both CLI and GUI**: Use from the terminal (`photorganizer`) or as a desktop app
   (`photorganizer-gui`)
 
 ## Safety
 
-**Before running any operation:**
-
-1. **Always use dry-run first** — all operations default to `--dry-run`. Preview what will happen,
-   then re-run without it to apply changes.
-2. **Back up before cleaning** — the "Clean" operations delete files. Make a backup or use
-   `--dry-run` to preview first.
-3. **Keep RAW files** — after converting RAW to JPG, keep your original RAW files as the master
-   copy. Converting is lossy even at high quality settings.
+- **`organize` and `convert` write straight away.** Try `organize` with `--dry-run` first. By default
+  it copies and leaves the source alone; `--move` moves.
+- **Everything else only shows a plan** until you add `--execute` (`import`, `sync run`) or
+  `--delete` (`dedupe`, `clean-blur`, `clean-small`, `clean-pairs`).
+- **Files are checked after copying.** A copy is read back and compared before it gets its real
+  name, so an interrupted run leaves no half-written photo.
+- **Nothing is deleted outright.** Removed and replaced files move to `.photorganizer/trash/` inside
+  the library. `photorganizer undo <library>` puts the last batch back. The trash uses disk space
+  until you empty it with `photorganizer trash purge`. The desktop app empties batches older than
+  30 days when it starts, for the folder chosen in Settings.
+- **The trash is not a backup.** It is on the same drive as the photos.
 
 ## Installation
 
@@ -58,46 +63,65 @@ dist/photorganizer-gui/photorganizer-gui
 
 ## Usage
 
-### CLI
+### Keeping two drives the same
 
 ```bash
-# Show all subcommands
-photorganizer --help
+# 1. New photos go to one drive first (shows the plan; add --execute to copy)
+photorganizer import /media/sdcard "/media/me/DISK A/photos"
 
-# Organize photos (dry-run by default!)
-photorganizer organize /source/photos /organized
+# 2. See how the two drives differ. Your photos are only read.
+photorganizer sync compare "/media/me/DISK A/photos" "/media/me/DISK B/photos"
 
-# Organize for real (no dry-run)
-photorganizer organize /source/photos /organized --no-dry-run
+# 3. Copy whatever is missing on either side (add --execute to write)
+photorganizer sync run "/media/me/DISK A/photos" "/media/me/DISK B/photos"
 
-# Remove duplicates (dry-run)
-photorganizer clean duplicates /my/photos --dry-run
-
-# Convert RAW to JPG
-photorganizer convert /raw/files /jpg/output --quality 90
+# 4. Check that both drives now have the same files
+photorganizer sync verify "/media/me/DISK A/photos" "/media/me/DISK B/photos"
 ```
+
+The first compare reads every file on both drives, which can take hours for a large library. Later
+ones, and `sync verify`, only read what is new or changed: they trust files whose size and date are
+the same as last time. A failing disk can damage a file without changing either, so every few months
+run `sync compare` with `--deep-verify`, which reads everything again.
+
+`sync run` copies in both directions and does not replace or remove anything by itself. You decide:
+
+| Situation | Default | Option |
+|---|---|---|
+| Same name, different content | left alone | `--resolve keep-a` / `keep-b` |
+| Same photo in different folders | left alone | `--layout keep-a` / `keep-b` |
+| Deleted from one drive with this app | left alone | `--deleted apply` / `restore` |
+| Can't be read on one drive | reported, exit code 1 | |
+
+`--mode mirror` makes B a copy of A instead; add `--allow-delete` to also move files that are only
+on B to B's trash. A plan that looks like a mistake, such as one removing a large part of a drive or
+mirroring in the opposite direction to last time, is refused unless you add `--force`.
+
+### Other commands
+
+```bash
+photorganizer --help                                  # every command
+
+photorganizer organize /source /organized --dry-run   # preview
+photorganizer organize /source /organized             # copy (add --move to move)
+
+photorganizer dedupe /my/photos                       # list byte-identical duplicates
+photorganizer dedupe /my/photos --delete              # move them to the trash
+photorganizer clean-pairs /my/photos                  # JPGs that have a DNG of the same shot
+photorganizer undo /my/photos                         # restore the last batch from the trash
+
+photorganizer convert /raw /jpg --quality 90          # RAWs that already have a JPG are skipped
+photorganizer index verify /my/photos                 # look for damaged files on one drive
+```
+
+Commands exit with 1 if any file failed, so they can be used in scripts.
 
 ### GUI
 
-Launch the desktop app:
-```bash
-photorganizer-gui
-```
-
-The GUI provides the same operations with a friendly interface:
-
-1. **Organize**: Select source/dest directories, choose whether to move vs copy, and run.
-   A progress bar shows real-time status. The log panel below records all actions.
-
-2. **Clean**: Three tools available:
-   - **Duplicates**: Find and remove duplicate photos (compares size, then pixel-perceptual hash)
-   - **Small images**: Remove images below a dimension threshold (e.g., 500x500)
-   - **JPG when RAW exists**: Delete JPG files when a matching RAW/DNG with the same base name exists
-
-3. **Convert**: Convert RAW/DNG to JPG. Choose the output quality (higher = better but larger).
-   Uses the `rawpy` library for high-quality demosaicing.
-
-4. **Settings**: Persist common paths and options across sessions.
+Launch the desktop app with `photorganizer-gui`. It has the same operations as the command line, plus
+a gallery and a dashboard. Scans, previews and compares never change your photos. Closing the window
+during a job stops the job safely first. The full log is written to
+`~/.local/state/photorganizer/logs/`.
 
 ### Development
 
@@ -111,21 +135,25 @@ make check       # Run all CI checks locally
 
 ## How Year/Month Organization Works
 
-The organizer reads each photo's EXIF capture date (DateTimeOriginal) and creates a folder
-structure like:
-
 ```
 organized/
   2023/
-    01_January/
+    01/
       IMG_20230101_120000.jpg
-    02_February/
+    02/
       ...
 ```
 
-When EXIF is unavailable (e.g., for some video files or PNGs without metadata), the app falls
-back to the file's modification time (`mtime`). Month names are localized and zero-padded
-for consistent sorting.
+`--template` changes the folders, for example `'{year}/{month_name}'`. The date comes from the first
+of these that is available:
+
+1. The capture date in the file (EXIF, or the video's own metadata), as shown on the camera's clock
+2. A date in the file name, such as `IMG_20230101_120000.jpg` or `Screenshot_2023-01-01-12-00-00.png`
+3. The file's modification date. These files are marked "low confidence" in previews.
+
+A RAW and its JPG, the two halves of a Live Photo, and `.xmp`/`.aae` edits stay together. Dates in
+videos and some RAW formats need [ExifTool](https://exiftool.org/) installed. If your system runs it
+in a sandbox (Firejail), the app warns that it can't see some folders.
 
 ## What Changed in v2.0
 
@@ -143,7 +171,7 @@ The legacy app lives in `legacy/` for reference.
 
 ## License
 
-MIT License — see [`LICENSE`](LICENSE) for details.
+MIT License.
 
 ## Contributing
 

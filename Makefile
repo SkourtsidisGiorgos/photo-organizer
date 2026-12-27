@@ -1,7 +1,7 @@
 .PHONY: install lint format format-check typecheck test check run-gui run-cli build-gui run-bundle install-desktop install-desktop-bundle
 
 install:
-	uv pip install -e ".[dev]"
+	uv sync --locked --extra dev
 
 # Register the app with the desktop (Linux): gives it a proper name + icon in the
 # dock/taskbar/Alt-Tab instead of a generic Python icon. Re-run after moving the venv.
@@ -35,7 +35,7 @@ typecheck:
 	uv run mypy src
 
 test:
-	xvfb-run -a uv run pytest || QT_QPA_PLATFORM=offscreen uv run pytest
+	QT_QPA_PLATFORM=offscreen uv run pytest
 
 # Everything CI runs.
 check: lint format-check typecheck test

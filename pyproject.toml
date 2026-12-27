@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "photorganizer"
 version = "2.0.0"
 description = "Organize, clean, and convert your photo collection — sorts media into YEAR/MM folders by capture date."
-readme = "README_v2.md"
+readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Giorgos Skourtsidis" }]
