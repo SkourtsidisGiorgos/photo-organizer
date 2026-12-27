@@ -112,6 +112,23 @@ What this replaces or removes on B goes to B's trash. Unplug B when it is done: 
 connected shares every power surge and mistake with the other one. Two drives in one home can still be
 lost together, so keep a third copy of what matters most somewhere else.
 
+### Import from a phone
+
+In the app: **Import**, then **Import from phone…**. Connect the phone with a USB cable, unlock it, and
+choose "File transfer" on it. **Find photos** shows what is new: camera, GoPro,
+screenshots, chats, other apps.
+
+```bash
+photorganizer import-phone "/media/me/DISK A/photos"                  # what is new on the phone
+photorganizer import-phone "/media/me/DISK A/photos" --execute        # camera, GoPro, screenshots
+photorganizer import-phone "/media/me/DISK A/photos" --only whatsapp --execute
+```
+
+Nothing on the phone is changed. The library remembers what it got from which phone, so the next import
+only copies new files, and pictures you deleted from the library don't come back. Screenshots go to
+`Screenshots/` and chats to `Chats/`, apart from your photos. This needs a Linux desktop that shows phones
+in its file manager. It is tested with Android; iPhones are supported but untested.
+
 ### Other commands
 
 ```bash
@@ -134,7 +151,12 @@ Commands exit with 1 if any file failed, so they can be used in scripts.
 ### GUI
 
 Launch the desktop app with `photorganizer-gui`. It has the same operations as the command line, plus
-a gallery and a dashboard. Scans, previews and compares never change your photos. Closing the window
+a gallery and a dashboard. In the gallery you can select photos (Ctrl+click, Shift+click, or drag a box;
+Space in the full-size view) and delete them from both drives at once. They go to each drive's trash,
+and **Undo** brings them back. On the other drive, only a file in the same folder with the same content
+is deleted. If that drive isn't connected, the next Sync lists the files under "Deleted".
+
+Scans, previews and compares never change your photos. Closing the window
 during a job stops the job safely first. The full log is written to
 `~/.local/state/photorganizer/logs/`.
 

@@ -27,7 +27,7 @@ from typer.core import TyperGroup
 
 from photorganizer import __version__
 from photorganizer.cli.progress import RichProgressReporter, log_result
-from photorganizer.core import clean, convert, templates, trash
+from photorganizer.core import clean, convert, phone, templates, trash
 from photorganizer.core import stats as stats_core
 from photorganizer.core.dedupe import Dedupe, GroupSelection, ReviewGroup, apply_review
 from photorganizer.core.fileops import InsufficientSpaceError
@@ -692,6 +692,85 @@ def import_(
             f"[bold red]Do NOT format the source yet:[/] {'; '.join(reasons) or 'incomplete'}."
         )
     if result.failed:
+        raise typer.Exit(code=1)
+
+
+@app.command("import-phone")
+def import_phone(
+    library: Path = typer.Argument(..., help="Library root to import into."),
+    only: list[str] = typer.Option(
+        [],
+        "--only",
+        metavar="GROUP",
+        help="Import just this group, such as camera or whatsapp. Can be repeated. "
+        "Default: camera, gopro and screenshots.",
+    ),
+    execute_flag: bool = typer.Option(
+        False, "--execute", help="Actually copy files. Without this, only what is new is shown."
+    ),
+    again: bool = typer.Option(
+        False,
+        "--again",
+        help="Also copy files that were imported before, even if you deleted them since.",
+    ),
+    template: str = typer.Option(
+        templates.DEFAULT_TEMPLATE, "--template", help="Destination folder template."
+    ),
+) -> None:
+    """Import new photos and videos straight from a phone connected by USB.
+
+    The phone is only read. Dry-run by default; pass --execute to copy.
+    """
+    _require_dir(library)
+    groups = {g.key: g for g in phone.GROUPS}
+    if unknown := [key for key in only if key not in groups]:
+        console.print(
+            f"[red]Error:[/] no group called {escape(', '.join(unknown))}. "
+            f"Choose from: {', '.join(groups)}."
+        )
+        raise typer.Exit(code=1)
+    chosen = only or [key for key, group in groups.items() if group.suggested]
+    phones = phone.find_phones()
+    if not phones:
+        console.print(
+            "No phone found. Connect it by USB, unlock it, and choose “File transfer” on it."
+        )
+        raise typer.Exit(code=1)
+    with RichProgressReporter() as reporter:
+        scan = phone.scan_phone(phones[0], library, again=again, reporter=reporter)
+    table = Table(title=escape(scan.phone.name))
+    for column in ("Group", "New files", "Size", "Imported before", "Import"):
+        table.add_column(column)
+    for found in scan.groups:
+        table.add_row(
+            f"{found.group.label} ({found.group.key})",
+            f"{len(found.new):,}",
+            humanize.naturalsize(found.new_bytes),
+            f"{found.imported_before:,}",
+            "yes" if found.group.key in chosen and found.new else "—",
+        )
+    console.print(table)
+    if not any(g.new for g in scan.groups if g.group.key in chosen):
+        console.print("[green]Nothing new to import.[/]")
+        return
+    if not execute_flag:
+        console.print("[yellow]DRY RUN[/] — nothing copied. Pass [bold]--execute[/] to apply.")
+        return
+    try:
+        with RichProgressReporter() as reporter:
+            result = phone.import_from_phone(scan, chosen, template=template, reporter=reporter)
+    except (templates.TemplateError, InsufficientSpaceError) as exc:
+        console.print(f"[red]Error:[/] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    for path, why in sorted(result.failed.items()):
+        console.print(f"[red]Not imported:[/] {escape(path)} ({escape(why)})")
+    console.print(
+        f"{result.imported:,} imported, {result.already_in_library:,} were already in the library, "
+        f"{len(result.failed):,} failed."
+    )
+    if result.stopped:
+        console.print(f"[red]{escape(result.stopped)}[/]")
+    if result.failed or result.stopped:
         raise typer.Exit(code=1)
 
 

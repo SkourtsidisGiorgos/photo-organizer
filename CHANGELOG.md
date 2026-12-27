@@ -16,11 +16,14 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
 - **Organize** never overwrites one source file with another, compares whole files before calling them
   duplicates, and can be run again on its own output without changing anything.
 - **Import** says "do not format the source" whenever a file failed or was left behind.
+- **Dates** of videos are read even when exiftool is sandboxed (firejail, snap) and can't open the folder.
 - **Trash** still works after a drive is mounted at another path, and failed restores can be retried.
 - **Clean pairs** only matches a JPG with a DNG in the same folder taken at the same moment.
 - **Clean** in the app deletes only the files it listed, even if the options were changed since.
 - **Convert** skips existing JPGs, turns portrait photos upright, and keeps camera, date and GPS data.
-- **Gallery**: portrait photos are shown upright.
+- **Gallery**: portrait photos are shown upright, and thumbnails (also in Duplicates) are no longer
+  stretched to a square. The full-size view no longer shows the previous photo under the next one's
+  name while that loads, and shows its hint for videos.
 - **App**: closing the window during a job no longer crashes; results of old jobs no longer reach
   closed screens; Cancel works in Clean, Duplicates and Convert; the log file is written.
 - **Sync** remembers what you cleaned up before the first compare, and a file that was deleted once,
@@ -37,6 +40,10 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
 
 ### Added
 
+- **Import from phone** in the Import screen, and `import-phone`: copies new photos and videos straight
+  from a phone connected by USB. It continues after an interruption, and only copies what is new.
+- **Gallery** can delete the photos you select, from both drives at once, with undo. It lists folders
+  outside `YEAR/MM`, such as `Chats/WhatsApp`, on their own, and opens faster on an indexed library.
 - `sync run --layout`, `--deleted`, `--force`; `convert --overwrite`; `import --template`.
 - The app's Sync screen shows moved, deleted and unreadable files, can re-read every file, and asks
   again before running a plan that looks like a mistake.
@@ -51,6 +58,8 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
 
 - Commands exit with 1 when any file failed or could not be read.
 - The content index is rebuilt once for dates after upgrading. Checksums are kept.
+- Tested with Python 3.14 and the newest versions of all dependencies. Only the core Qt package is
+  installed now, without the browser engine that the full one brings along.
 
 ### Removed
 

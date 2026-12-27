@@ -39,6 +39,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import IO
 
 from PIL import Image
 
@@ -131,11 +132,12 @@ def reset_exiftool_cache() -> None:
 
 
 def _run_exiftool(
-    args: list[str], *, timeout: float | None = None
+    args: list[str], *, timeout: float | None = None, stdin: IO[bytes] | None = None
 ) -> subprocess.CompletedProcess[str]:
     """Thin, monkeypatchable wrapper around the exiftool subprocess call."""
     return subprocess.run(
         ["exiftool", *args],
+        stdin=stdin if stdin is not None else subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -249,19 +251,24 @@ def _warn_exiftool_blocked(path: Path) -> None:
 
 def _read_exiftool(path: Path) -> dict[str, object]:
     """Run exiftool on one file and return the requested fields (empty on any problem)."""
+    fields = [
+        "-json",
+        *(f"-{f}" for f in _EXIFTOOL_DATE_FIELDS),
+        *(f"-{f}" for f in _EXIFTOOL_SUBSEC_FIELDS.values()),
+    ]
     try:
-        result = _run_exiftool(
-            [
-                "-json",
-                *(f"-{f}" for f in _EXIFTOOL_DATE_FIELDS),
-                *(f"-{f}" for f in _EXIFTOOL_SUBSEC_FIELDS.values()),
-                str(path.absolute()),
-            ],
-            timeout=_EXIFTOOL_TIMEOUT,
-        )
-        if result.returncode != 0:
-            if "not found" in (getattr(result, "stderr", None) or "") and path.exists():
+        result = _run_exiftool([*fields, str(path.absolute())], timeout=_EXIFTOOL_TIMEOUT)
+        if (
+            result.returncode != 0
+            and "not found" in (getattr(result, "stderr", None) or "")
+            and path.exists()
+        ):
+            # A sandboxed exiftool can't open the file, but it can read one opened for it.
+            with path.open("rb") as f:
+                result = _run_exiftool([*fields, "-"], timeout=_EXIFTOOL_TIMEOUT, stdin=f)
+            if result.returncode != 0:
                 _warn_exiftool_blocked(path)
+        if result.returncode != 0:
             return {}
         payload = json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:

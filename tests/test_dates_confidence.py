@@ -441,3 +441,30 @@ def test_sandboxed_exiftool_is_reported_once(
         assert dates.resolve_taken_date(tmp_path / name).source == "filesystem"
 
     assert sum("sandboxed" in r.message for r in caplog.records) == 1
+
+
+def test_a_sandboxed_exiftool_gets_the_opened_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Firejail and snap hide most folders from exiftool, but not a file that is handed to it."""
+    video = tmp_path / "GX010001.MP4"
+    video.write_bytes(b"video")
+    read: list[bytes] = []
+
+    class _Blocked:
+        returncode, stdout, stderr = 1, "", f"Error: File not found - {video}"
+
+    class _Read:
+        returncode, stdout, stderr = 0, '[{"DateTimeOriginal": "2024:07:08 09:10:11"}]', ""
+
+    def run(args, *, timeout=None, stdin=None):  # type: ignore[no-untyped-def]
+        if args[-1] != "-":
+            return _Blocked()
+        read.append(stdin.read())
+        return _Read()
+
+    monkeypatch.setattr(dates, "_exiftool_is_available", lambda: True)
+    monkeypatch.setattr(dates, "_run_exiftool", run)
+
+    assert dates.resolve_taken_date(video).taken == datetime(2024, 7, 8, 9, 10, 11)
+    assert read == [b"video"]

@@ -79,6 +79,7 @@ class ImportView:
             QLabel,
             QLineEdit,
             QPushButton,
+            QStackedWidget,
             QTableWidget,
             QVBoxLayout,
             QWidget,
@@ -93,8 +94,8 @@ class ImportView:
 
         from photorganizer.gui.widgets import make_header, mark_variant, polish_table
 
-        self.widget = QWidget()
-        root = QVBoxLayout(self.widget)
+        folder_page = QWidget()
+        root = QVBoxLayout(folder_page)
         root.setContentsMargins(16, 12, 16, 12)
         root.setSpacing(10)
 
@@ -106,6 +107,15 @@ class ImportView:
                 "the filename — the source is only ever read, never modified.",
             )
         )
+
+        phone_row = QHBoxLayout()
+        self.phone_btn = QPushButton("Import from phone…")
+        self.phone_btn.setToolTip("Copy new photos straight from a phone connected by USB")
+        self.phone_btn.clicked.connect(self._open_phone_page)
+        phone_row.addWidget(self.phone_btn)
+        phone_row.addWidget(QLabel("or choose a folder, camera, or SD card below."))
+        phone_row.addStretch(1)
+        root.addLayout(phone_row)
 
         # --- Source / library pickers -----------------------------------------------------
         paths_box = QGroupBox("Folders")
@@ -195,10 +205,30 @@ class ImportView:
 
         root.addWidget(summary_box)
 
+        from photorganizer.gui.views.phone_import import PhoneImportPage
+
+        self.phone_page = PhoneImportPage(shell, store, self._close_phone_page)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(folder_page)
+        self.pages.addWidget(self.phone_page.widget)
+        self.widget: QWidget = self.pages
+
         # A plan is only good for the folders and options it was made with.
         self.source_edit.textChanged.connect(self._forget_plan)
         self.library_edit.textChanged.connect(self._forget_plan)
         self.duplicate_combo.currentIndexChanged.connect(self._forget_plan)
+
+    # --- Phone page -----------------------------------------------------------------------
+
+    def _open_phone_page(self) -> None:
+        if library := self.library_edit.text().strip():
+            self.phone_page.library_edit.setText(library)
+        self.pages.setCurrentIndex(1)
+
+    def _close_phone_page(self) -> None:
+        if library := self.phone_page.library_edit.text().strip():
+            self.library_edit.setText(library)
+        self.pages.setCurrentIndex(0)
 
     # --- UI helpers -----------------------------------------------------------------------
 
@@ -248,6 +278,7 @@ class ImportView:
             self.library_edit,
             self.recent_combo,
             self.duplicate_combo,
+            self.phone_btn,
         ):
             control.setEnabled(not running)
 
