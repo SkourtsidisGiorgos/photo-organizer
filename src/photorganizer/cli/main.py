@@ -10,17 +10,20 @@ from __future__ import annotations
 import logging
 import re
 import shlex
+import sqlite3
 import sys
 from collections.abc import Sequence
 from datetime import timedelta
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 import humanize
 import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from typer.core import TyperGroup
 
 from photorganizer import __version__
 from photorganizer.cli.progress import RichProgressReporter, log_result
@@ -36,7 +39,7 @@ from photorganizer.core.importer import (
     is_source_fully_imported,
     plan_import,
 )
-from photorganizer.core.index import status, update, verify
+from photorganizer.core.index import index_exists, status, update, verify
 from photorganizer.core.organizer import DiskSpaceError, Organizer
 from photorganizer.core.scan import describe_types
 from photorganizer.core.sync import (
@@ -59,7 +62,23 @@ from photorganizer.core.sync import (
 from photorganizer.logging_setup import configure_logging
 from photorganizer.models import DuplicatePolicy, OperationResult
 
+
+class _ExplainErrors(TyperGroup):
+    """Report a drive or index problem in one line instead of a page of traceback."""
+
+    def invoke(self, ctx: Any) -> Any:
+        try:
+            return super().invoke(ctx)
+        except BrokenPipeError:  # e.g. "| head": not a problem, and nobody left to tell
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            logger.debug("Command failed", exc_info=True)  # the log file keeps the details
+            console.print(f"[red]Error:[/] {escape(str(exc))}")
+            raise typer.Exit(code=1) from exc
+
+
 app = typer.Typer(
+    cls=_ExplainErrors,
     name="photorganizer",
     help="Organize, clean, and convert your photo collection.",
     no_args_is_help=True,
@@ -181,7 +200,7 @@ def organize(
             pair_companions=pair_companions,
         )
     except templates.TemplateError as exc:
-        console.print(f"[red]Error:[/] {exc}")
+        console.print(f"[red]Error:[/] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
     plan = organizer.plan()
@@ -204,7 +223,7 @@ def organize(
         with RichProgressReporter() as reporter:
             result = organizer.execute(plan, reporter)
     except DiskSpaceError as exc:
-        console.print(f"[red]Error:[/] {exc}")
+        console.print(f"[red]Error:[/] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
     log_result(logger, result)
     _print_replaced_hint(dest, result)
@@ -225,7 +244,10 @@ def _interactive_selections(review_groups: list[ReviewGroup]) -> list[GroupSelec
         console.print(f"\n[bold]Group {i} of {len(review_groups)}[/] — {len(group.members)} copies")
         for idx, member in enumerate(group.members):
             marker = " [green](suggested keeper)[/]" if idx == group.suggested_keeper else ""
-            console.print(f"  [{idx}] {member.path} — {humanize.naturalsize(member.size)}{marker}")
+            console.print(
+                f"  \\[{idx}] {escape(str(member.path))} — "
+                f"{humanize.naturalsize(member.size)}{marker}"
+            )
         raw = typer.prompt("Keeper index", default=str(group.suggested_keeper), show_default=True)
         try:
             choice = int(raw)
@@ -388,7 +410,10 @@ _STATS_DATE_FMT = "%Y-%m-%d %H:%M:%S"
 def _fmt_stats_dt(value: object) -> str:
     from datetime import datetime
 
-    return value.strftime(_STATS_DATE_FMT) if isinstance(value, datetime) else "never"
+    # Stored in UTC; shown on the user's clock.
+    if not isinstance(value, datetime):
+        return "never"
+    return value.astimezone().strftime(_STATS_DATE_FMT)
 
 
 def _print_stats_summary(report: stats_core.LibraryReport) -> None:
@@ -397,7 +422,7 @@ def _print_stats_summary(report: stats_core.LibraryReport) -> None:
     if not report.complete:
         source_note += ", incomplete — cancelled"
     console.print(
-        f"[bold]{report.root}[/] — {inv.total_files:,} file(s), "
+        f"[bold]{escape(report.root)}[/] — {inv.total_files:,} file(s), "
         f"{humanize.naturalsize(inv.total_bytes)} (source: {source_note})"
     )
     if inv.oldest_taken and inv.newest_taken:
@@ -429,7 +454,7 @@ def _print_stats_summary(report: stats_core.LibraryReport) -> None:
     health.add_row(
         "Structure",
         f"{report.structure.misplaced_count:,} misplaced, "
-        f"{report.structure.foreign_count:,} foreign file(s)",
+        f"{report.structure.foreign_count:,} not a photo or video",
     )
     health.add_row(
         "Dates",
@@ -469,25 +494,37 @@ def stats(
     output: Path | None = typer.Option(
         None, "--output", help="Write the report to a file (.json, else Markdown)."
     ),
+    template: str = typer.Option(
+        templates.DEFAULT_TEMPLATE,
+        "--template",
+        help="The folder template you organize with; files in other folders count as misplaced.",
+    ),
 ) -> None:
     """Show library inventory and health: counts by year/type, structure/date/storage
     health, and a duplicate estimate. Prefers the content index (instant) when present.
     """
     _require_dir(root)
+    try:
+        templates.validate_template(template)
+    except templates.TemplateError as exc:
+        console.print(f"[red]Error:[/] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
     # A live progress bar would corrupt --json's stdout (and clutter a piped --output-only
     # run), so it's only wired up for the human-readable Rich summary.
     if json_output:
-        report = stats_core.generate_report(root)
+        report = stats_core.generate_report(root, template=template)
     else:
         with RichProgressReporter() as reporter:
-            report = stats_core.generate_report(root, progress=reporter)
+            report = stats_core.generate_report(root, template=template, progress=reporter)
 
     if output is not None:
         if output.suffix.lower() == ".json":
             stats_core.write_json_report(report, output)
         else:
             stats_core.write_markdown_report(report, output)
-        console.print(f"Report written to {output}")
+        # On stderr with --json, where stdout is for the data alone.
+        note = Console(stderr=True) if json_output else console
+        note.print(f"Report written to {escape(str(output))}")
 
     if json_output:
         import json
@@ -509,7 +546,7 @@ _IMPORT_LABELS: dict[str, str] = {
 
 def _print_import_plan(imp_plan: ImportPlan) -> None:
     counts = imp_plan.counts
-    table = Table(title=f"{imp_plan.source}  ->  {imp_plan.library}")
+    table = Table(title=escape(f"{imp_plan.source}  ->  {imp_plan.library}"))
     table.add_column("Class")
     table.add_column("Count", justify="right")
     table.add_column("Bytes", justify="right")
@@ -551,8 +588,8 @@ def _print_import_plan(imp_plan: ImportPlan) -> None:
     for item in new_items[:_DETAIL_LIMIT]:
         low_confidence = " (low confidence)" if item.date_source in ("filesystem", "now") else ""
         preview.add_row(
-            item.source.name,
-            item.dest.relative_to(imp_plan.library).as_posix(),
+            escape(item.source.name),
+            escape(item.dest.relative_to(imp_plan.library).as_posix()),
             f"{item.taken.strftime('%Y-%m-%d %H:%M:%S')}{low_confidence}",
         )
     console.print(preview)
@@ -571,11 +608,7 @@ def _log_import_result(result: ImportResult) -> None:
         result.duration_seconds,
     )
     if result.failed_files:
-        console.print("[red]Failed:[/]")
-        for f in result.failed_files[:20]:
-            console.print(f"  {f.source}: {f.error}")
-        if len(result.failed_files) > 20:
-            console.print(f"  ... and {len(result.failed_files) - 20} more")
+        _print_paths("[red]Failed:[/]", [f"{f.source}: {f.error}" for f in result.failed_files])
 
 
 @app.command("import")
@@ -596,6 +629,11 @@ def import_(
     template: str = typer.Option(
         templates.DEFAULT_TEMPLATE, "--template", help="Destination folder template."
     ),
+    pair_companions: bool = typer.Option(
+        True,
+        "--pair-companions/--no-pair-companions",
+        help="Give RAW+JPG and Live Photo pairs the same folder and name (default: on).",
+    ),
 ) -> None:
     """Import new media from <source> into <library>/<template>/ (default: YEAR/MM).
 
@@ -613,10 +651,11 @@ def import_(
                 duplicate_policy=duplicates,
                 exact=not fast,
                 template=template,
+                pair_companions=pair_companions,
                 progress=reporter,
             )
     except (ImportOverlapError, templates.TemplateError, OSError) as exc:
-        console.print(f"[red]Error:[/] {exc}")
+        console.print(f"[red]Error:[/] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
     _print_import_plan(imp_plan)
@@ -671,9 +710,10 @@ def index_update(
     with RichProgressReporter() as reporter:
         result = update(root, progress=reporter)
     logger.info(
-        "Index updated: %d added, %d changed, %d removed, %d failed (%.1fs)",
+        "Index updated: %d added, %d changed, %d moved, %d removed, %d failed (%.1fs)",
         result.added,
         result.updated,
+        result.moved,
         result.removed,
         result.failed,
         result.duration_seconds,
@@ -695,6 +735,12 @@ def index_verify(
     from datetime import timedelta
 
     _require_dir(root)
+    if not index_exists(root):
+        console.print(
+            f"[red]Nothing was checked:[/] there are no recorded checksums for "
+            f"{escape(str(root))} yet. Run [bold]photorganizer index update[/] first."
+        )
+        raise typer.Exit(code=1)
     since = timedelta(days=since_days) if since_days else None
     with RichProgressReporter() as reporter:
         result = verify(root, since=since, progress=reporter)
@@ -727,9 +773,9 @@ def index_status(root: Path = typer.Argument(..., help="Library root directory."
     console.print(f"Pending (new/changed): {st.pending_new + st.pending_changed}")
     console.print(f"Missing from disk: {st.missing_files}")
     if st.last_update:
-        console.print(f"Last update: {st.last_update.strftime('%Y-%m-%d %H:%M:%S')}")
+        console.print(f"Last update: {_fmt_stats_dt(st.last_update)}")
     if st.last_verify:
-        console.print(f"Last verify: {st.last_verify.strftime('%Y-%m-%d %H:%M:%S')}")
+        console.print(f"Last verify: {_fmt_stats_dt(st.last_verify)}")
 
 
 # --- Sync commands -----------------------------------------------------------
@@ -807,7 +853,7 @@ def _entry_bytes(entry: DiffEntry) -> int:
 
 
 def _print_diff(diff: LibraryDiff, *, full: bool) -> None:
-    summary = Table(title=f"{diff.root_a}  <->  {diff.root_b}")
+    summary = Table(title=escape(f"{diff.root_a}  <->  {diff.root_b}"))
     summary.add_column("Class")
     summary.add_column("Count", justify="right")
     summary.add_column("Bytes", justify="right")
@@ -837,7 +883,7 @@ def _print_diff(diff: LibraryDiff, *, full: bool) -> None:
             "(paths differ only by letter case — copy is unsafe; rename manually):"
         )
         for conflict in diff.case_conflicts:
-            console.print(f"  {' / '.join(conflict.variants)}")
+            console.print(f"  {escape(' / '.join(conflict.variants))}")
 
     unreadable_dirs = [
         f"{root / folder}/"
@@ -1106,7 +1152,11 @@ def sync_verify(
     root_b: Path = typer.Argument(..., help="Second library root."),
     deep_verify: bool = typer.Option(False, "--deep-verify", help="Re-hash to detect bitrot."),
 ) -> None:
-    """Exit 0 iff the two roots are content-identical."""
+    """Check that both roots hold the same files. Exits 0 only if they do.
+
+    Goes by the checksum recorded for each file, and reads only new or changed files. A file
+    that went bad on the disk looks unchanged: add --deep-verify to read everything and find it.
+    """
     diff = _compare_or_exit(root_a, root_b, deep_verify=deep_verify)
 
     if diff.is_identical:
@@ -1158,7 +1208,7 @@ def trash_list(root: Path = typer.Argument(..., help="Library root directory."))
     if not operations:
         console.print("No trash operations.")
         return
-    table = Table(title=f"Trash — {root}")
+    table = Table(title=escape(f"Trash — {root}"))
     table.add_column("Operation")
     table.add_column("Kind")
     table.add_column("When")
@@ -1169,7 +1219,7 @@ def trash_list(root: Path = typer.Argument(..., help="Library root directory."))
         table.add_row(
             op.operation_id,
             op.kind,
-            op.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+            _fmt_stats_dt(op.created_at),
             str(op.file_count),
             humanize.naturalsize(op.total_bytes),
             "complete" if op.finalized else "[yellow]incomplete[/]",
@@ -1218,7 +1268,7 @@ def undo_cmd(
     try:
         report = trash.undo(root, operation_id)
     except trash.TrashOperationNotFoundError as exc:
-        console.print(f"[red]Error:[/] {exc}")
+        console.print(f"[red]Error:[/] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
     console.print(
@@ -1232,9 +1282,7 @@ def undo_cmd(
             "(suffixed ' (restored)').[/]"
         )
     if report.failed_files:
-        console.print("[red]Failed:[/]")
-        for f in report.failed_files[:20]:
-            console.print(f"  {f}")
+        _print_paths("[red]Failed:[/]", report.failed_files)
         raise typer.Exit(code=1)
 
 

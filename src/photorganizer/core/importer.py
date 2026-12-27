@@ -7,7 +7,7 @@ recognized and skipped. Follows the project's plan/execute split:
 
 * :func:`plan_import` is pure — it hashes the source (the unavoidable cost of the
   "already imported" guarantee), classifies every file, and resolves a destination for
-  each via :func:`~photorganizer.core.organizer.resolve_destination`. It never touches
+  each via :func:`~photorganizer.core.organizer.resolve_destination_group`. It never touches
   the library.
 * :func:`execute_import` is the only function that writes files. **Copy only, never
   move** — the source is left bit-identical. Each copy lands via a temp file that is
@@ -41,11 +41,22 @@ from photorganizer.core.fileops import (
     copy_verified,
 )
 from photorganizer.core.index import CancellableToken
-from photorganizer.core.organizer import FolderNames, find_sidecars, resolve_destination
+from photorganizer.core.organizer import (
+    FolderNames,
+    find_sidecars,
+    group_media_by_companions,
+    resolve_destination_group,
+)
 from photorganizer.core.scan import describe_types, find_unsupported, scan_to_list
 from photorganizer.core.trash import TrashSession
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
-from photorganizer.models import DateSource, DuplicatePolicy, MediaKind, OperationResult
+from photorganizer.models import (
+    DateSource,
+    DuplicatePolicy,
+    MediaFile,
+    MediaKind,
+    OperationResult,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +203,7 @@ def plan_import(
     duplicate_policy: DuplicatePolicy = DuplicatePolicy.RENAME,
     exact: bool = True,
     template: str = templates.DEFAULT_TEMPLATE,
+    pair_companions: bool = True,
     progress: ProgressReporter = NULL_REPORTER,
     is_cancelled: CancellableToken | None = None,
 ) -> ImportPlan:
@@ -199,7 +211,10 @@ def plan_import(
 
     New files go into the folder ``template`` gives them (see :mod:`photorganizer.core.templates`;
     invalid ones raise ``TemplateError``). ``.xmp``/``.aae`` sidecars follow the photo they
-    belong to.
+    belong to. With ``pair_companions`` (the default) so do the parts of one shot, a RAW and its
+    JPG or a Live Photo and its video: they share a folder and a name, even when that name has
+    to change. Camera counters wrap around, so a JPG left alone under its old name could end up
+    next to a different photo's RAW and pass for its copy.
 
     ``exact`` (the default) hashes every source file — the only way to guarantee that
     re-importing the same card, or a phone folder that still holds last year's photos,
@@ -240,59 +255,50 @@ def plan_import(
     )
     progress.on_start(total_files=len(media_files), total_bytes=total_bytes if exact else 0)
 
-    for media in media_files:
+    groups: list[list[MediaFile]] = [[m] for m in media_files]
+    if pair_companions:
+        by_path = {m.path: m for m in media_files}
+        groups = [
+            [by_path[p] for p in (primary.path, *companions) if p in by_path]
+            for primary, companions in group_media_by_companions(media_files)
+        ]
+
+    for group in groups:
+        digests: dict[Path, bytes | None] = {}
+        for media in group:
+            if token.is_cancelled():
+                break
+            try:
+                digests[media.path] = index._hash_file(media.path, token) if exact else None
+            except index._Cancelled:
+                break
+            except OSError as exc:
+                result.scan_failures.append(media.path)
+                log_and_report(
+                    logger, progress, logging.WARNING, f"Could not read {media.path}: {exc}"
+                )
+                continue
+            progress.on_file(media.path, media.size if exact else 0)
         if token.is_cancelled():
             result.complete = False
             break
-        try:
-            digest = index._hash_file(media.path, token) if exact else None
-        except index._Cancelled:
-            result.complete = False
-            break
-        except OSError as exc:
-            result.scan_failures.append(media.path)
-            log_and_report(logger, progress, logging.WARNING, f"Could not read {media.path}: {exc}")
+        readable = [m for m in group if m.path in digests]
+        if not readable:
             continue
-        progress.on_file(media.path, media.size if exact else 0)
 
-        date_result = resolve_taken_date(media.path)
-        target_dir = library / templates.render_template(template, date_result.taken, media.kind)
-        if target_dir not in folders:
-            folders[target_dir] = FolderNames(target_dir)
-
-        key = _content_key(media.path, media.size, digest)
-        classification = known.classify(key)
-        # Not SKIP: its same-name shortcut would call a file "new" yet give it no new place.
-        policy = (
-            DuplicatePolicy.RENAME if duplicate_policy is DuplicatePolicy.SKIP else duplicate_policy
-        )
-        dest, _action = resolve_destination(
-            media.path, target_dir, folders[target_dir], policy, "copy"
-        )
-        if classification == "new":
-            folders[target_dir].reserve(dest.name)
-            known.add(key, dest)
-
-        result.items.append(
-            ImportPlanItem(
-                source=media.path,
-                dest=dest,
-                taken=date_result.taken,
-                date_source=date_result.source,
-                classification=classification,
-                size=media.size,
-                digest=digest,
-            )
-        )
-        for sidecar in find_sidecars(media.path):
-            if sidecar in sidecars_done:  # e.g. one .xmp for both the RAW and the JPG
-                continue
-            sidecars_done.add(sidecar)
-            item = _plan_sidecar(sidecar, known.location(key), result.items[-1], folders)
-            if item is None:
-                result.scan_failures.append(sidecar)
-            else:
-                result.items.append(item)
+        first = len(result.items)
+        _plan_group(readable, digests, result, known, folders, template)
+        for item in result.items[first:]:
+            for sidecar in find_sidecars(item.source):
+                if sidecar in sidecars_done:  # e.g. one .xmp for both the RAW and the JPG
+                    continue
+                sidecars_done.add(sidecar)
+                key = _content_key(item.source, item.size, item.digest)
+                planned = _plan_sidecar(sidecar, known.location(key), item, folders)
+                if planned is None:
+                    result.scan_failures.append(sidecar)
+                else:
+                    result.items.append(planned)
 
     result.unsupported = [p for p in find_unsupported(source) if p not in sidecars_done]
     if result.unsupported:
@@ -367,6 +373,75 @@ class _KnownContent:
         return self.in_library.get(key) or self.planned[key]
 
 
+def _plan_group(
+    group: list[MediaFile],
+    digests: dict[Path, bytes | None],
+    result: ImportPlan,
+    known: _KnownContent,
+    folders: dict[Path, FolderNames],
+    template: str,
+) -> None:
+    """Classify the files of one shot (usually just one) and give the new ones a place."""
+    date = resolve_taken_date(group[0].path)
+    target_dir = result.library / templates.render_template(template, date.taken, group[0].kind)
+    keys = {m.path: _content_key(m.path, m.size, digests[m.path]) for m in group}
+    classes = {m.path: known.classify(keys[m.path]) for m in group}
+    new = [m.path for m in group if classes[m.path] == "new"]
+    present = [m.path for m in group if classes[m.path] != "new"]
+
+    dests: dict[Path, Path] = {}
+    if new and present:
+        # Part of this shot is in the library already: put the rest next to it.
+        anchor = known.location(keys[present[0]])
+        names = _names_in(anchor.parent, folders)
+        for path in new:
+            dest = anchor.with_suffix(path.suffix)
+            counter = 0
+            while names.is_taken(dest.name):
+                counter += 1
+                dest = anchor.with_name(f"{anchor.stem}_{counter}{path.suffix}")
+            names.reserve(dest.name)
+            dests[path] = dest
+    if not new or not present:
+        # Not SKIP: its same-name shortcut would call a file "new" yet give it no new place.
+        policy = result.duplicate_policy
+        if policy is DuplicatePolicy.SKIP:
+            policy = DuplicatePolicy.RENAME
+        members = new or present
+        names = _names_in(target_dir, folders)
+        placed = resolve_destination_group(
+            members[0], members[1:], target_dir, names, policy, "copy"
+        )
+        dests = {path: dest for path, (dest, _action) in placed.items()}
+        for path in new:
+            names.reserve(dests[path].name)
+
+    for media in group:
+        path = media.path
+        # Two identical files can carry the same name with different suffixes.
+        if classes[path] == "new" and known.classify(keys[path]) == "new":
+            known.add(keys[path], dests[path])
+        elif classes[path] == "new":
+            classes[path] = known.classify(keys[path])
+        result.items.append(
+            ImportPlanItem(
+                source=path,
+                dest=dests.get(path) or known.location(keys[path]),
+                taken=date.taken,
+                date_source=date.source,
+                classification=classes[path],
+                size=media.size,
+                digest=digests[path],
+            )
+        )
+
+
+def _names_in(folder: Path, folders: dict[Path, FolderNames]) -> FolderNames:
+    if folder not in folders:
+        folders[folder] = FolderNames(folder)
+    return folders[folder]
+
+
 def _plan_sidecar(
     sidecar: Path, owner_dest: Path, owner: ImportPlanItem, folders: dict[Path, FolderNames]
 ) -> ImportPlanItem | None:
@@ -378,10 +453,7 @@ def _plan_sidecar(
     try:
         size = sidecar.stat().st_size
         digest = index._hash_file(sidecar)
-        target_dir = owner_dest.parent
-        if target_dir not in folders:
-            folders[target_dir] = FolderNames(target_dir)
-        names = folders[target_dir]
+        names = _names_in(owner_dest.parent, folders)
 
         dest = owner_dest.with_suffix(sidecar.suffix)
         counter = 0

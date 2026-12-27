@@ -71,6 +71,7 @@ crux of the sizing behavior (oldest generated goes first, not oldest touched).
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import logging
@@ -290,6 +291,15 @@ class EvictionReport:
     scanned_bytes: int = 0
     evicted_files: int = 0
     evicted_bytes: int = 0
+
+
+def cache_size(root: Path) -> int:
+    """Total bytes of cached thumbnails and previews under ``root``."""
+    total = 0
+    for path in cache_dir_for(root).rglob("*.jpg"):
+        with contextlib.suppress(OSError):  # replaced or evicted meanwhile
+            total += path.stat().st_size
+    return total
 
 
 def evict_lru(root: Path, *, max_bytes: int) -> EvictionReport:

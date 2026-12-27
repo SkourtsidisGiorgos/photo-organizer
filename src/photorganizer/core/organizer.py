@@ -134,7 +134,7 @@ class Organizer:
 
         media = scan_to_list(self.source_dir)
         groups: list[tuple[MediaFile, list[Path]]] = (
-            _group_media_by_companions(media) if self.pair_companions else [(m, []) for m in media]
+            group_media_by_companions(media) if self.pair_companions else [(m, []) for m in media]
         )
 
         for primary, companions in groups:
@@ -384,7 +384,7 @@ class Organizer:
 # --- Companion grouping (prompt 09) ---------------------------------------------------
 
 
-def _group_media_by_companions(media: list[MediaFile]) -> list[tuple[MediaFile, list[Path]]]:
+def group_media_by_companions(media: list[MediaFile]) -> list[tuple[MediaFile, list[Path]]]:
     """Group scanned media into ``(primary, companions)`` pairs by exact same-folder basename.
 
     Only an *exact* ``(parent, stem)`` match pairs — ``IMG_001.jpg`` and ``IMG_001 (1).jpg``

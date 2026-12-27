@@ -212,3 +212,80 @@ def test_new_sidecar_joins_a_photo_imported_earlier(card: Path, lib: Path) -> No
     _file(card / "a.xmp", b"edits")
     _run(card, lib)
     assert _photos(lib) == {"best/beach.jpg": b"a", "best/beach.xmp": b"edits"}
+
+
+# --- The parts of one shot stay together ---------------------------------------------------
+
+
+def test_pair_is_renamed_together(card: Path, lib: Path) -> None:
+    """The camera's counter wrapped around: IMG_1.JPG in the library is a different photo.
+
+    Left as IMG_1.DNG, the new RAW would sit next to it, and "clean pairs" would take the old
+    photo for its redundant JPG.
+    """
+    _file(lib / "2021/07/IMG_1.JPG", b"old photo")
+    _file(card / "IMG_1.DNG", b"raw")
+    _file(card / "IMG_1.JPG", b"jpg")
+    _file(card / "IMG_1.xmp", b"<x/>")
+    _run(card, lib)
+    assert _photos(lib) == {
+        "2021/07/IMG_1.JPG": b"old photo",
+        "2021/07/IMG_1_1.DNG": b"raw",
+        "2021/07/IMG_1_1.JPG": b"jpg",
+        "2021/07/IMG_1_1.xmp": b"<x/>",
+    }
+
+
+def test_rest_of_a_pair_joins_the_part_already_imported(card: Path, lib: Path) -> None:
+    _file(lib / "trips/lake.jpg", b"jpg")
+    _file(lib / "trips/lake.mov", b"another clip")
+    _file(card / "IMG_1.DNG", b"raw")
+    _file(card / "IMG_1.JPG", b"jpg")
+    _file(card / "IMG_1.MOV", b"clip")
+    plan, result = _run(card, lib)
+    assert (result.imported, result.skipped_already_present) == (2, 1)
+    assert _photos(lib)["trips/lake.DNG"] == b"raw"
+    assert _photos(lib)["trips/lake_1.MOV"] == b"clip"
+    assert _photos(lib)["trips/lake.mov"] == b"another clip"
+    assert is_source_fully_imported(plan, result)
+    assert _run(card, lib)[1].imported == 0
+
+
+def test_pair_shares_the_date_of_its_photo(card: Path, lib: Path) -> None:
+    """A Live Photo's video often has no date of its own that can be read."""
+    _file(card / "IMG_1.HEIC", b"photo")
+    os.utime(_file(card / "IMG_1.MOV", b"clip"), (_WHEN + 90 * 86400, _WHEN + 90 * 86400))
+    _run(card, lib)
+    assert set(_photos(lib)) == {"2021/07/IMG_1.HEIC", "2021/07/IMG_1.MOV"}
+
+
+def test_pairing_can_be_turned_off(card: Path, lib: Path) -> None:
+    _file(lib / "2021/07/IMG_1.JPG", b"old photo")
+    _file(card / "IMG_1.DNG", b"raw")
+    _file(card / "IMG_1.JPG", b"jpg")
+    _run(card, lib, pair_companions=False)
+    assert set(_photos(lib)) == {"2021/07/IMG_1.JPG", "2021/07/IMG_1.DNG", "2021/07/IMG_1_1.JPG"}
+
+
+def test_twins_within_one_pair_are_imported_once(card: Path, lib: Path) -> None:
+    _file(card / "IMG_1.jpg", b"same")
+    _file(card / "IMG_1.jpeg", b"same")
+    plan, result = _run(card, lib)
+    assert (result.imported, result.skipped_source_duplicate) == (1, 1)
+    assert is_source_fully_imported(plan, result)
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores file permissions"
+)
+def test_unreadable_half_of_a_pair_does_not_hold_back_the_other(card: Path, lib: Path) -> None:
+    raw = _file(card / "IMG_1.DNG", b"raw")
+    _file(card / "IMG_1.JPG", b"jpg")
+    raw.chmod(0)
+    try:
+        plan, result = _run(card, lib)
+    finally:
+        raw.chmod(0o644)
+    assert set(_photos(lib).values()) == {b"jpg"}
+    assert plan.scan_failures == [raw]
+    assert not is_source_fully_imported(plan, result)

@@ -48,6 +48,8 @@ _FILE_BACKUP_COUNT = 5
 
 # Marker so repeated calls don't stack duplicate handlers on the root logger.
 _CONFIGURED_HANDLERS: set[int] = set()
+#: Handlers a person reads. The chosen level applies to these; the log file gets everything.
+_DISPLAY_HANDLERS: list[logging.Handler] = []
 _FILE_HANDLER_ATTACHED = False
 
 
@@ -131,9 +133,10 @@ def configure_logging(
     Parameters
     ----------
     level:
-        Minimum level for the package root logger. The file handler always captures DEBUG.
+        Minimum level shown in the terminal or log panel. The file handler always captures DEBUG.
     rich:
-        Attach a :class:`rich.logging.RichHandler` for pretty CLI output (uncurated).
+        Attach a :class:`rich.logging.RichHandler` for pretty CLI output (uncurated). A second
+        call reuses the one that is there, or every line would be printed twice.
     extra_handlers:
         Additional display handlers (e.g. the GUI's Qt log handler). Attached at most once
         across repeated calls.
@@ -167,7 +170,7 @@ def configure_logging(
 
     # --- Display handlers. ------------------------------------------------------------
     display_handlers: list[logging.Handler] = []
-    if rich:
+    if rich and not any(_is_rich_handler(handler) for handler in logger.handlers):
         from rich.console import Console
         from rich.logging import RichHandler
 
@@ -198,6 +201,7 @@ def configure_logging(
             handler.setFormatter(display_formatter)
         logger.addHandler(handler)
         _CONFIGURED_HANDLERS.add(id(handler))
+        _DISPLAY_HANDLERS.append(handler)
 
     for handler in curated_handlers:
         if id(handler) in _CONFIGURED_HANDLERS:
@@ -208,18 +212,22 @@ def configure_logging(
             handler.addFilter(UserMessageFilter())
         logger.addHandler(handler)
         _CONFIGURED_HANDLERS.add(id(handler))
+        _DISPLAY_HANDLERS.append(handler)
 
+    set_level(level)
     return logger
 
 
 def set_level(level: int) -> None:
-    """Adjust the package root log level live (used by the GUI Settings view).
+    """Adjust what the terminal or log panel shows (used live by the GUI Settings view).
 
-    Never raises the level above DEBUG when a file handler is attached, so the raw file trail
-    stays complete regardless of what the display level is set to.
+    The logger itself stays at DEBUG while a file handler is attached, so the raw file trail is
+    complete regardless of what the display level is set to.
     """
     logger = logging.getLogger(ROOT_LOGGER_NAME)
     logger.setLevel(min(level, logging.DEBUG) if _FILE_HANDLER_ATTACHED else level)
+    for handler in _DISPLAY_HANDLERS:
+        handler.setLevel(level)
 
 
 def _reset_for_tests() -> None:
@@ -229,6 +237,7 @@ def _reset_for_tests() -> None:
     for handler in list(logger.handlers):
         logger.removeHandler(handler)
     _CONFIGURED_HANDLERS.clear()
+    _DISPLAY_HANDLERS.clear()
     _FILE_HANDLER_ATTACHED = False
 
 

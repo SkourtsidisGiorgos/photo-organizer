@@ -83,6 +83,13 @@ class _NullCancellableToken:
 _null_token: CancellableToken = _NullCancellableToken()
 
 
+class IndexUnusableError(OSError, ValueError):
+    """The index can't be opened: damaged, in use elsewhere, or on a read-only drive.
+
+    The photos themselves are never affected. The message says what to do about it.
+    """
+
+
 class _Cancelled(Exception):
     """Raised internally to unwind out of a hash operation on cancellation."""
 
@@ -118,6 +125,8 @@ class UpdateReport:
 
     added: int = 0
     updated: int = 0
+    #: Files found in another folder than before. Their checksums carried over.
+    moved: int = 0
     removed: int = 0
     failed: int = 0
     #: Files that exist but could not be read. Whatever the index holds for them is stale.
@@ -204,9 +213,9 @@ class IndexDB:
         elif row[0] == 2:
             self._migrate_v2_to_v3(conn)
         elif row[0] != _INDEX_VERSION:
-            raise ValueError(
+            raise IndexUnusableError(
                 f"Index version mismatch: expected {_INDEX_VERSION}, got {row[0]}. "
-                f"Rebuild the index by deleting {_INDEX_FILENAME}"
+                f"Rebuild the index by deleting {self._db_path}"
             )
 
         conn.execute(
@@ -250,10 +259,32 @@ class IndexDB:
         logger.info("Migrated index schema v2 -> v3 (capture dates will be re-read).")
 
     def __enter__(self) -> IndexDB:
-        self._conn = sqlite3.connect(self._db_path)
-        self._conn.execute("PRAGMA journal_mode = WAL")
-        self._ensure_schema()
+        try:
+            self._conn = sqlite3.connect(self._db_path)
+            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._ensure_schema()
+        except (sqlite3.Error, ValueError) as exc:
+            self.__exit__()
+            if isinstance(exc, IndexUnusableError):
+                raise
+            raise IndexUnusableError(self._explain(exc)) from exc
         return self
+
+    def _explain(self, exc: Exception) -> str:
+        """Say what is wrong with the database file, and what to do about it."""
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return (
+                f"The index of {self._root} is in use by another photorganizer window or "
+                f"command. Wait for it to finish, then try again."
+            )
+        if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            return (
+                f"The index file {self._db_path} is damaged ({exc}). Your photos are not "
+                f"affected. Delete that file to have it rebuilt. If the drive was not unplugged "
+                f"while in use, check the drive as well."
+            )
+        return f"Cannot open the index file {self._db_path}: {exc}"
 
     def __exit__(self, *exc: object) -> None:
         if self._conn is not None:
@@ -366,7 +397,15 @@ def _hash_file(path: Path, token: CancellableToken | None = None) -> bytes:
 
 
 def _ensure_index_dir(root: Path) -> None:
-    (root / _PHOTORGANIZER_DIR).mkdir(exist_ok=True)
+    """Create the state folder, or explain why this library can't be worked on."""
+    folder = root / _PHOTORGANIZER_DIR
+    if root.is_dir() and not os.access(folder if folder.is_dir() else root, os.W_OK):
+        raise IndexUnusableError(
+            f"{root} is read-only, so its index can't be updated. Linux mounts a drive this way "
+            f"when it finds errors on it or when Windows did not shut it down cleanly. You can "
+            f"still copy photos off it with import."
+        )
+    folder.mkdir(exist_ok=True)
 
 
 @dataclass(slots=True)
@@ -492,6 +531,33 @@ def digest_lookup(root: Path) -> Callable[[Path], str | None]:
     return lookup
 
 
+def _find_moved(
+    new: list[str],
+    vanished: list[str],
+    indexed: dict[str, IndexEntry],
+    disk_files: dict[str, tuple[Path, int, int]],
+) -> dict[str, IndexEntry]:
+    """Match files at a new path with rows whose file is gone: ``{new path: old row}``.
+
+    Same name, size, and modification time to the nanosecond, with exactly one candidate on
+    each side. Reorganizing a library would otherwise mean reading all of it again, and would
+    replace checksums taken when the files were known to be good with whatever is there now.
+    """
+    gone: dict[tuple[str, int, int], list[str]] = {}
+    for rel in vanished:
+        row = indexed[rel]
+        gone.setdefault((rel.rpartition("/")[2], row.size, row.mtime_ns), []).append(rel)
+    arrived: dict[tuple[str, int, int], list[str]] = {}
+    for rel in new:
+        _, size, mtime_ns = disk_files[rel]
+        arrived.setdefault((rel.rpartition("/")[2], size, mtime_ns), []).append(rel)
+    return {
+        rels[0]: indexed[gone[key][0]]
+        for key, rels in arrived.items()
+        if len(rels) == 1 and len(gone.get(key, ())) == 1
+    }
+
+
 # --- Public API ----------------------------------------------------------------------
 
 
@@ -505,7 +571,8 @@ def update(
 
     New files are hashed and added, changed files (size or mtime differs) are
     re-hashed, deleted files are dropped from the index, and unchanged files are
-    left alone — the fast path that makes daily use viable on large libraries.
+    left alone — the fast path that makes daily use viable on large libraries. Files that only
+    moved to another folder keep their checksum too (see :func:`_find_moved`).
 
     Files and folders that exist but can't be read are listed in the report and their index
     rows are kept: callers must check ``failed_files``/``unreadable_dirs`` before concluding
@@ -539,7 +606,19 @@ def update(
         ]
         deleted = [rel for rel in indexed if rel not in disk_files and not unreadable.covers(rel)]
 
-        progress.on_start(len(to_hash), 0)
+        moved = _find_moved(
+            [rel for rel in to_hash if rel not in indexed], deleted, indexed, disk_files
+        )
+        for rel, row in moved.items():
+            db.upsert(replace(row, relative_path=rel))
+            db.remove(row.relative_path)
+        db.commit()
+        report.moved = len(moved)
+        to_hash = [rel for rel in to_hash if rel not in moved]
+        moved_from = {row.relative_path for row in moved.values()}
+        deleted = [rel for rel in deleted if rel not in moved_from]
+
+        progress.on_start(len(to_hash), sum(disk_files[rel][1] for rel in to_hash))
         batch = 0
 
         for rel in to_hash:
@@ -636,16 +715,14 @@ def verify(
 
     with IndexDB(root) as db:
         entries = db.get_all_entries()
-        progress.on_start(len(entries), 0)
+        due = [e for e in entries if not (cutoff and e.verified_at and e.verified_at >= cutoff)]
+        report.skipped = len(entries) - len(due)
+        progress.on_start(len(due), sum(e.size for e in due))
         batch = 0
 
-        for entry in entries:
+        for entry in due:
             if token.is_cancelled():
                 break
-
-            if cutoff and entry.verified_at and entry.verified_at >= cutoff:
-                report.skipped += 1
-                continue
 
             path = root / entry.relative_path
             try:

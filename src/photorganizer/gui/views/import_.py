@@ -291,6 +291,7 @@ class ImportView:
         self._shell.set_status("Scanning…")
 
         template = self._store.get_str(SettingsKey.ORGANIZE_TEMPLATE) or DEFAULT_TEMPLATE
+        pair_companions = self._store.get_bool(SettingsKey.PAIR_COMPANIONS)
         captured: list[ImportPlan] = []
 
         def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
@@ -299,6 +300,7 @@ class ImportView:
                 library,
                 duplicate_policy=policy,
                 template=template,
+                pair_companions=pair_companions,
                 progress=rep,
                 is_cancelled=cancel,
             )

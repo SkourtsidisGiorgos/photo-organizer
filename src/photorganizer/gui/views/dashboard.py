@@ -27,6 +27,7 @@ from PySide6.QtCore import QObject, Signal
 from photorganizer.core import index as index_module
 from photorganizer.core import stats as stats_core
 from photorganizer.core.stats import Inventory, LibraryReport
+from photorganizer.core.templates import DEFAULT_TEMPLATE
 from photorganizer.events import NULL_REPORTER, log_and_report
 from photorganizer.gui.views.settings import SettingsKey, SettingsStore
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
@@ -219,10 +220,13 @@ class DashboardView:
             return
         logger.info("Computing library stats for %s…", root_path)
         self._shell.set_status("Computing stats…")
+        template = self._store.get_str(SettingsKey.ORGANIZE_TEMPLATE) or DEFAULT_TEMPLATE
         captured: list[LibraryReport] = []
 
         def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
-            report = stats_core.generate_report(root_path, progress=rep, is_cancelled=cancel)
+            report = stats_core.generate_report(
+                root_path, template=template, progress=rep, is_cancelled=cancel
+            )
             captured.append(report)
             return OperationResult(processed=report.inventory.total_files)
 
@@ -244,7 +248,8 @@ class DashboardView:
         if not report.complete:
             source_note += " (incomplete — cancelled)"
         self.source_label.setText(
-            f"Source: {source_note}. Generated {report.generated_at.strftime('%Y-%m-%d %H:%M:%S')}."
+            f"Source: {source_note}. Generated "
+            f"{report.generated_at.astimezone().strftime('%Y-%m-%d %H:%M:%S')}."
         )
 
         self._tile_values["files"].setText(f"{inv.total_files:,}")

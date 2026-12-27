@@ -7,12 +7,15 @@ drives were identical when they weren't.
 from __future__ import annotations
 
 import os
+import threading
+import time
 from collections.abc import Iterator
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
-from photorganizer.core import index, library, sync, trash
+from photorganizer.core import disks, index, library, sync, trash
 from photorganizer.core.sync import (
     RiskyPlanError,
     SyncRootError,
@@ -21,6 +24,7 @@ from photorganizer.core.sync import (
     plan,
     verify_identical,
 )
+from photorganizer.events import CallbackProgressReporter
 from test_sync import corrupt_in_place, make_lib, tree_digests
 
 pytestmark = pytest.mark.skipif(
@@ -485,3 +489,161 @@ def test_tmp_suffix_is_known_to_the_scanner() -> None:
     from photorganizer.core import scan
 
     assert sync._TMP_SUFFIX in scan.TEMP_SUFFIXES
+
+
+# --- Deliberately deleted, lost, or back again ---------------------------------------------
+
+
+def _status(a: Path, b: Path, rel: str) -> str:
+    return next(e.status for e in compare(a, b).entries if e.relative_path == rel)
+
+
+@pytest.mark.parametrize("purged", [False, True])
+def test_a_deleted_file_that_came_back_and_then_got_lost_is_missing(
+    tmp_path: Path, purged: bool
+) -> None:
+    """Otherwise an old clean-up would explain away every later loss of the same photo."""
+    a, b = _libs(tmp_path, {"x.jpg": b"x", "y.jpg": b"y"}, {"x.jpg": b"x", "y.jpg": b"y"})
+    trash.trash(b, "clean-blur", [b / "x.jpg"])
+    assert _status(a, b, "x.jpg") == "deleted_in_b"
+    if purged:
+        trash.purge(b, older_than=timedelta(0))
+        assert _status(a, b, "x.jpg") == "deleted_in_b"
+
+    execute(plan(compare(a, b), deletions="restore"))
+    (b / "x.jpg").unlink()  # lost before anyone compared again
+    assert _status(a, b, "x.jpg") == "missing_in_b"
+
+    execute(plan(compare(a, b)))
+    trash.trash(b, "clean-blur", [b / "x.jpg"])  # and deleting it once more still counts
+    assert _status(a, b, "x.jpg") == "deleted_in_b"
+
+
+def test_a_deleted_file_copied_back_by_hand_counts_as_back(tmp_path: Path) -> None:
+    a, b = _libs(tmp_path, {"x.jpg": b"x", "y.jpg": b"y"}, {"x.jpg": b"x", "y.jpg": b"y"})
+    trash.trash(b, "dedupe", [b / "x.jpg"])
+    (b / "x.jpg").write_bytes(b"x")
+    assert _status(a, b, "x.jpg") == "identical"
+    (b / "x.jpg").unlink()
+    assert _status(a, b, "x.jpg") == "missing_in_b"
+
+
+@pytest.mark.parametrize("purged", [False, True])
+def test_cleaning_before_the_first_index_is_remembered(tmp_path: Path, purged: bool) -> None:
+    """Sync used to bring back everything that was cleaned up before the first compare."""
+    a, b = _libs(tmp_path, {"x.jpg": b"x", "y.jpg": b"y"}, {"x.jpg": b"x", "y.jpg": b"y"})
+    assert not index.index_exists(a)
+    trash.trash(a, "clean-small", [a / "x.jpg"], index_lookup=index.digest_lookup(a))
+    if purged:
+        trash.purge(a, older_than=timedelta(0))
+
+    execute(plan(compare(a, b)))
+
+    assert not (a / "x.jpg").exists()
+    assert (b / "x.jpg").exists()
+
+
+def test_purge_only_ever_deletes_the_operation_it_looked_at(tmp_path: Path) -> None:
+    for name in ("x", "y"):
+        (tmp_path / name).write_bytes(name.encode())
+    first = trash.trash(tmp_path, "clean-blur", [tmp_path / "x"])
+    trash.trash(tmp_path, "clean-blur", [tmp_path / "y"])
+    text = first.manifest_path.read_text()
+    first.manifest_path.write_text(text.replace(first.operation_id, "."))
+    assert {op.operation_id for op in trash.list_operations(tmp_path)} >= {first.operation_id}
+
+
+# --- Both drives at once -------------------------------------------------------------------
+
+
+@pytest.fixture
+def two_disks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(disks, "on_same_disk", lambda _a, _b: False)
+
+
+def test_drives_are_read_at_the_same_time(
+    tmp_path: Path, two_disks: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = _libs(tmp_path, {"x.jpg": b"x"}, {"x.jpg": b"x"})
+    meet = threading.Barrier(2, timeout=5)  # breaks if one is only read after the other
+    real = index._hash_file
+
+    def hash_file(path: Path, token: object = None) -> bytes:
+        meet.wait()
+        return real(path, token)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(index, "_hash_file", hash_file)
+    assert compare(a, b, deep_verify=True).is_identical
+
+
+def test_reading_both_at_once_finds_the_same_things(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock
+) -> None:
+    files_a = {"same.jpg": b"s", "a.jpg": b"a", "diff.jpg": b"1", "bad.jpg": b"good", "l.jpg": b"l"}
+    files_b = {
+        "same.jpg": b"s",
+        "b.jpg": b"b",
+        "diff.jpg": b"22",
+        "bad.jpg": b"good",
+        "l.jpg": b"l",
+    }
+    a, b = _libs(tmp_path, files_a, files_b)
+    compare(a, b)
+    corrupt_in_place(b / "bad.jpg")
+    lock(a / "l.jpg")
+    results = []
+    for same_disk in (True, False):
+        monkeypatch.setattr(disks, "on_same_disk", lambda _a, _b, same=same_disk: same)
+        results.append(compare(a, b, deep_verify=True))
+    one_by_one, together = results
+    assert together.entries == one_by_one.entries
+    assert together.counts["corrupt_b"] == together.counts["unreadable"] == 1
+
+
+def test_progress_of_two_drives_is_one_bar(tmp_path: Path, two_disks: None) -> None:
+    a, b = _libs(tmp_path, {"x": b"xx", "y": b"yyy"}, {"x": b"xx"})
+    events: list[tuple[str, int, int]] = []
+    compare(
+        a,
+        b,
+        progress=CallbackProgressReporter(
+            on_start=lambda n, size: events.append(("start", n, size)),
+            on_file=lambda _p, size: events.append(("file", 1, size)),
+            on_done=lambda r: events.append(("done", r.processed, r.total_bytes)),
+        ),
+    )
+    assert events[0] == ("start", 3, 7)
+    assert sorted(events[1:-1]) == [("file", 1, 2), ("file", 1, 2), ("file", 1, 3)]
+    assert events[-1] == ("done", 3, 7)
+
+
+@pytest.mark.parametrize("unplugged", ["a", "b"])
+def test_failure_on_one_drive_stops_reading_the_other(
+    tmp_path: Path, two_disks: None, monkeypatch: pytest.MonkeyPatch, unplugged: str
+) -> None:
+    a, b = _libs(tmp_path, {"x": b"x"}, {"x": b"x"})
+    stopped = threading.Event()
+
+    def update(root: Path, *, progress: object, is_cancelled: index.CancellableToken) -> object:
+        if root.name == unplugged:
+            raise OSError("the drive was unplugged")
+        for _ in range(500):
+            if is_cancelled.is_cancelled():
+                stopped.set()
+                return index.UpdateReport()
+            time.sleep(0.01)
+        return index.UpdateReport()
+
+    monkeypatch.setattr(index, "update", update)
+    with pytest.raises(OSError, match="unplugged"):
+        compare(a, b)
+    assert stopped.is_set()
+
+
+def test_two_folders_on_one_disk_are_pointed_out(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    a, b = _libs(tmp_path, {}, {})
+    messages: list[str] = []
+    compare(a, b, progress=CallbackProgressReporter(on_log=lambda _l, m: messages.append(m)))
+    assert any("on the same disk" in m for m in messages)

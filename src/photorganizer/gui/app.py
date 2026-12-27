@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import logging
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import humanize
 
 from photorganizer.events import NULL_REPORTER, log_and_report
+from photorganizer.models import OperationResult
 
 logger = logging.getLogger(__name__)
 
@@ -623,6 +625,27 @@ def _evict_thumbnail_cache_on_start(store: object) -> None:
         )
 
 
+def _start_housekeeping(window: MainWindow, store: object, on_done: Callable[[], None]) -> None:
+    """Empty old trash and trim the thumbnail cache without holding up the window.
+
+    An external drive that has to spin up first, or a large trash, takes a while.
+    """
+    from .workers import CancelToken, QtProgressReporter, Worker
+
+    def job(_reporter: QtProgressReporter, _cancel: CancelToken) -> OperationResult:
+        _purge_trash_on_start(store)
+        _evict_thumbnail_cache_on_start(store)
+        return OperationResult()
+
+    worker = Worker(job, QtProgressReporter(), background=True)
+    worker.deliver_to(
+        window.window,
+        lambda _result: on_done(),
+        lambda message: logger.warning("Start-up housekeeping failed: %s", message),
+    )
+    worker.start()
+
+
 def main() -> int:
     """Launch the desktop application.
 
@@ -661,11 +684,8 @@ def main() -> int:
     set_level(dict(LOG_LEVELS).get(store.get_str(SettingsKey.LOG_LEVEL), logging.INFO))
     apply_theme(app, store.get_str(SettingsKey.THEME))
 
-    # Before the start-up housekeeping, so the log panel is there to show what it removed.
     window = build_main_window(handler)
     assert isinstance(window, MainWindow)
-    _purge_trash_on_start(store)
-    _evict_thumbnail_cache_on_start(store)
 
     dashboard = DashboardView(window, store)
     window.replace_view("Dashboard", dashboard.widget)
@@ -702,6 +722,7 @@ def main() -> int:
     window.window.show()
 
     _tell_user("Photo Organizer started.")
+    _start_housekeeping(window, store, on_done=settings.refresh)
     exit_code = int(app.exec())
     stop_all_workers()  # the session can end without the window being closed first
     return exit_code

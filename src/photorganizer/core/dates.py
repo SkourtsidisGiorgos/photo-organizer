@@ -37,7 +37,7 @@ import os
 import re
 import subprocess
 import xml.etree.ElementTree as ET
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from PIL import Image
@@ -89,6 +89,8 @@ _MAYBE_PILLOW: frozenset[str] = frozenset({".heic", ".heif", ".avif"})
 
 # Digital capture dates before this are an unset clock, not history.
 _MIN_YEAR = 1971
+# The days clocks start counting from when nobody has set them.
+_CLOCK_EPOCHS: frozenset[date] = frozenset({date(1904, 1, 1), date(1970, 1, 1), date(1980, 1, 1)})
 
 # Cap each per-file exiftool call so one wedged invocation can't stall a whole scan.
 _EXIFTOOL_TIMEOUT = 10.0
@@ -197,6 +199,14 @@ def _parse_exif_datetime(value: object, subsec: object = None) -> datetime | Non
         return None
 
 
+def _is_real_date(taken: datetime) -> bool:
+    """Whether a camera date can be true, rather than an unset clock's 1970, 1904, or 2098."""
+    if taken > datetime.now() + timedelta(days=1):
+        return False
+    # An early year alone proves nothing: scans of old prints are dated by hand.
+    return taken.date() not in _CLOCK_EPOCHS
+
+
 def _utc_to_local(value: datetime) -> datetime:
     """Convert naive UTC to naive local time on this computer."""
     return value.replace(tzinfo=UTC).astimezone().replace(tzinfo=None)
@@ -215,7 +225,7 @@ def get_exif_date_pillow(path: Path) -> datetime | None:
             tags = {**main, **main.get_ifd(_EXIF_IFD)}
         for tag in _EXIF_DATE_TAGS:
             parsed = _parse_exif_datetime(tags.get(tag), tags.get(_EXIF_SUBSEC_TAGS[tag]))
-            if parsed is not None:
+            if parsed is not None and _is_real_date(parsed):
                 return parsed
     except Exception as exc:  # Pillow raises a wide variety of errors on bad files.
         # Pillow can't open every RAW/HEIC flavour, and exiftool gets its turn next.
@@ -270,7 +280,7 @@ def _exiftool_date(path: Path) -> tuple[datetime | None, bool]:
     for name in _EXIFTOOL_DATE_FIELDS:
         value = data.get(name)
         parsed = _parse_exif_datetime(value, data.get(_EXIFTOOL_SUBSEC_FIELDS.get(name, "")))
-        if parsed is None or parsed.year < _MIN_YEAR:  # QuickTime's "unset" is 1904-01-01
+        if parsed is None or parsed.year < _MIN_YEAR or not _is_real_date(parsed):
             continue
         is_utc = (suffix in _QUICKTIME_SUFFIXES and name in _QUICKTIME_UTC_FIELDS) or (
             suffix in VIDEO_FORMATS and str(value).endswith("Z")

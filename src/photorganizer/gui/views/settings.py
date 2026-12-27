@@ -19,15 +19,20 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 import humanize
 
 from photorganizer import logging_setup
 from photorganizer.core import templates, thumbnails, trash
-from photorganizer.models import MediaKind
+from photorganizer.core.thumbnails import EvictionReport
+from photorganizer.core.trash import TrashOperationSummary, UndoReport
+from photorganizer.models import MediaKind, OperationResult
+
+_T = TypeVar("_T")
 
 #: Sample date/kind used to render a live example of the organize folder template.
 _TEMPLATE_EXAMPLE_DATE = datetime(2023, 7, 4, 10, 30, 0)
@@ -221,6 +226,9 @@ class SettingsView:
 
         self._shell = shell
         self._store = store
+        # Only the answer to the latest request is shown.
+        self._trash_request = 0
+        self._cache_request = 0
 
         self.widget = QWidget()
         root = QVBoxLayout(self.widget)
@@ -344,7 +352,6 @@ class SettingsView:
         trash_layout.addWidget(self.trash_size_label)
 
         root.addWidget(trash_box)
-        self._refresh_trash()
 
         cache_box = QGroupBox("Gallery thumbnail cache")
         cache_layout = QVBoxLayout(cache_box)
@@ -381,7 +388,6 @@ class SettingsView:
         cache_layout.addLayout(evict_row)
 
         root.addWidget(cache_box)
-        self._refresh_cache_size()
 
         self.save_btn = QPushButton("Save")
         mark_variant(self.save_btn, "primary")
@@ -395,6 +401,7 @@ class SettingsView:
         self.status_label.setWordWrap(True)
         root.addWidget(self.status_label)
         root.addStretch(1)
+        self.refresh()
 
     # --- helpers --------------------------------------------------------------------------
 
@@ -425,22 +432,60 @@ class SettingsView:
         path = Path(text)
         return path if path.is_dir() else None
 
-    def _refresh_trash(self) -> None:
-        from PySide6.QtWidgets import QPushButton, QTableWidgetItem
+    def refresh(self) -> None:
+        """Read the trash and the thumbnail cache size again."""
+        self._refresh_trash()
+        self._refresh_cache_size()
 
+    def _in_background(
+        self, job: Callable[[], _T], on_done: Callable[[_T], None], *, quiet: bool = True
+    ) -> None:
+        """Run ``job`` off the UI thread: these folders are on external drives.
+
+        ``quiet`` jobs only look something up, so closing the window doesn't ask about them.
+        """
+        from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
+
+        captured: list[_T] = []
+
+        def run(_reporter: QtProgressReporter, _cancel: CancelToken) -> OperationResult:
+            captured.append(job())
+            return OperationResult()
+
+        worker = Worker(run, QtProgressReporter(), background=quiet)
+        worker.deliver_to(self.widget, lambda _result: on_done(captured[0]), self._on_failed)
+        worker.start()
+
+    def _on_failed(self, message: str) -> None:
+        logger.error("Settings: %s", message)
+        self.trash_table.setEnabled(True)
+        self.status_label.setText(f"⚠ {message}")
+
+    def _refresh_trash(self) -> None:
         root = self._trash_root()
+        self._trash_request += 1
+        request = self._trash_request
         self.trash_table.setRowCount(0)
         if root is None:
             self.trash_size_label.setText("Select a folder to see its trash.")
             return
+        self.trash_size_label.setText("Reading the trash…")
 
-        operations = trash.list_operations(root)
+        def show(found: tuple[list[TrashOperationSummary], int]) -> None:
+            if request == self._trash_request:  # else another folder was chosen meanwhile
+                self._show_trash(root, *found)
+
+        self._in_background(lambda: (trash.list_operations(root), trash.trash_size(root)), show)
+
+    def _show_trash(self, root: Path, operations: list[TrashOperationSummary], size: int) -> None:
+        from PySide6.QtWidgets import QPushButton, QTableWidgetItem
+
         self.trash_table.setRowCount(len(operations))
         for row, op in enumerate(operations):
             values = [
                 op.operation_id,
                 op.kind,
-                op.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+                op.created_at.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
                 str(op.file_count),
                 humanize.naturalsize(op.total_bytes),
             ]
@@ -452,22 +497,27 @@ class SettingsView:
             )
             self.trash_table.setCellWidget(row, 5, restore_btn)
 
-        self.trash_size_label.setText(f"Trash size: {humanize.naturalsize(trash.trash_size(root))}")
+        self.trash_size_label.setText(f"Trash size: {humanize.naturalsize(size)}")
 
     def _on_restore(self, root: Path, operation_id: str) -> None:
-        report = trash.undo(root, operation_id)
-        logger.info(
-            "Restored trash operation %s: %d restored, %d renamed, %d failed.",
-            operation_id,
-            report.restored,
-            report.renamed,
-            report.failed,
-        )
-        self.status_label.setText(
-            f"Restored {report.restored} file(s) from {operation_id} "
-            f"({report.renamed} renamed, {report.failed} failed)."
-        )
-        self._refresh_trash()
+        def show(report: UndoReport) -> None:
+            logger.info(
+                "Restored trash operation %s: %d restored, %d renamed, %d failed.",
+                operation_id,
+                report.restored,
+                report.renamed,
+                report.failed,
+            )
+            self.status_label.setText(
+                f"Restored {report.restored} file(s) from {operation_id} "
+                f"({report.renamed} renamed, {report.failed} failed)."
+            )
+            self.trash_table.setEnabled(True)
+            self._refresh_trash()
+
+        self.trash_table.setEnabled(False)
+        self.status_label.setText(f"Restoring {operation_id}…")
+        self._in_background(lambda: trash.undo(root, operation_id), show, quiet=False)
 
     def _on_cache_browse(self) -> None:
         from PySide6.QtWidgets import QFileDialog
@@ -492,13 +542,14 @@ class SettingsView:
         if root is None:
             self.cache_size_label.setText("Select a folder to see its thumbnail cache size.")
             return
-        thumbs_dir = thumbnails.cache_dir_for(root)
-        total = (
-            sum(f.stat().st_size for f in thumbs_dir.rglob("*.jpg") if f.is_file())
-            if thumbs_dir.is_dir()
-            else 0
-        )
-        self.cache_size_label.setText(f"Thumbnail cache size: {humanize.naturalsize(total)}")
+        self._cache_request += 1
+        request = self._cache_request
+
+        def show(size: int) -> None:
+            if request == self._cache_request:
+                self.cache_size_label.setText(f"Thumbnail cache size: {humanize.naturalsize(size)}")
+
+        self._in_background(lambda: thumbnails.cache_size(root), show)
 
     def _on_evict_cache(self) -> None:
         root = self._cache_root()
@@ -507,21 +558,24 @@ class SettingsView:
             return
         max_bytes = self.cache_max_spin.value() * 1024 * 1024
         self._store.set(SettingsKey.GALLERY_CACHE_MAX_MB, self.cache_max_spin.value())
-        report = thumbnails.evict_lru(root, max_bytes=max_bytes)
-        logger.info(
-            "Thumbnail cache eviction under %s: removed %d file(s), freed %d bytes "
-            "(scanned %d file(s), %d bytes).",
-            root,
-            report.evicted_files,
-            report.evicted_bytes,
-            report.scanned_files,
-            report.scanned_bytes,
-        )
-        self.status_label.setText(
-            f"Evicted {report.evicted_files} thumbnail(s), "
-            f"freed {humanize.naturalsize(report.evicted_bytes)}."
-        )
-        self._refresh_cache_size()
+
+        def show(report: EvictionReport) -> None:
+            logger.info(
+                "Thumbnail cache eviction under %s: removed %d file(s), freed %d bytes "
+                "(scanned %d file(s), %d bytes).",
+                root,
+                report.evicted_files,
+                report.evicted_bytes,
+                report.scanned_files,
+                report.scanned_bytes,
+            )
+            self.status_label.setText(
+                f"Evicted {report.evicted_files} thumbnail(s), "
+                f"freed {humanize.naturalsize(report.evicted_bytes)}."
+            )
+            self._refresh_cache_size()
+
+        self._in_background(lambda: thumbnails.evict_lru(root, max_bytes=max_bytes), show)
 
     def _on_template_changed(self) -> None:
         text = self.template_edit.text().strip() or templates.DEFAULT_TEMPLATE

@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
+import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from photorganizer.core import index as index_module
 from photorganizer.core.index import (
     _INDEX_FILENAME,
     IndexDB,
+    IndexUnusableError,
     _hash_file,
     status,
     update,
     verify,
 )
+from photorganizer.events import CallbackProgressReporter
 
 
 @pytest.fixture
@@ -536,3 +541,124 @@ def test_digest_lookup_only_answers_for_unchanged_files(tmp_path: Path) -> None:
     photo.write_bytes(b"changed")
     assert digest_lookup(tmp_path)(photo) is None
     assert digest_lookup(tmp_path)(Path("/somewhere/else.jpg")) is None
+
+
+# --- Moved files keep their checksum -------------------------------------------------------
+
+
+def _hashed(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record which files get read in full."""
+    names: list[str] = []
+    real = index_module._hash_file
+
+    def spy(path: Path, token: object = None) -> bytes:
+        names.append(path.name)
+        return real(path, token)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(index_module, "_hash_file", spy)
+    return names
+
+
+def test_moved_files_are_not_read_again(
+    indexed_library: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lib = indexed_library
+    verify(lib)
+    with IndexDB(lib) as db:
+        before = db.get("a.jpg")
+    assert before is not None and before.verified_at is not None
+    (lib / "2023/01").mkdir(parents=True)
+    (lib / "a.jpg").rename(lib / "2023/01/a.jpg")
+
+    read = _hashed(monkeypatch)
+    report = update(lib)
+
+    assert (report.moved, report.added, report.removed, read) == (1, 0, 0, [])
+    with IndexDB(lib) as db:
+        after = db.get("2023/01/a.jpg")
+        assert db.get("a.jpg") is None
+    assert after == dataclasses.replace(before, relative_path="2023/01/a.jpg")
+
+
+def test_damage_that_happened_before_a_move_is_still_found(indexed_library: Path) -> None:
+    """Hashing a moved file afresh would have recorded the damaged bytes as the right ones."""
+    path = indexed_library / "a.jpg"
+    stat = path.stat()
+    data = bytearray(path.read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    path.write_bytes(data)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    (indexed_library / "new").mkdir()
+    path.rename(indexed_library / "new/a.jpg")
+
+    update(indexed_library)
+
+    assert [c.relative_path for c in verify(indexed_library).corrupted_files] == ["new/a.jpg"]
+
+
+def test_ambiguous_moves_are_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two candidates with the same name, size, and time: only the content can tell them apart."""
+    for folder, data in (("x", b"one"), ("y", b"two")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "p.bin").write_bytes(data)
+        os.utime(tmp_path / folder / "p.bin", (1_600_000_000, 1_600_000_000))
+    update(tmp_path)
+    (tmp_path / "x").rename(tmp_path / "x2")
+    (tmp_path / "y").rename(tmp_path / "y2")
+
+    read = _hashed(monkeypatch)
+    report = update(tmp_path)
+
+    assert (report.moved, report.added, report.removed) == (0, 2, 2)
+    assert read == ["p.bin", "p.bin"]
+
+
+# --- An index that can't be used -----------------------------------------------------------
+
+
+def test_damaged_index_says_how_to_fix_it(indexed_library: Path) -> None:
+    (indexed_library / _INDEX_FILENAME).write_bytes(b"not a database" * 100)
+    with pytest.raises(IndexUnusableError, match=r"damaged.*photos are not affected.*Delete"):
+        update(indexed_library)
+
+
+def test_index_in_use_elsewhere_says_so(
+    indexed_library: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda path: real_connect(path, timeout=0.05))
+    other = real_connect(indexed_library / _INDEX_FILENAME)
+    try:
+        other.execute("PRAGMA locking_mode = EXCLUSIVE")
+        other.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(IndexUnusableError, match="in use by another"):
+            update(indexed_library)
+    finally:
+        other.close()
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores file permissions"
+)
+def test_read_only_library_says_so(tmp_path: Path) -> None:
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib").chmod(0o555)
+    try:
+        with pytest.raises(IndexUnusableError, match="read-only"):
+            update(tmp_path / "lib")
+    finally:
+        (tmp_path / "lib").chmod(0o755)
+
+
+def test_progress_of_verify_counts_only_what_is_due(indexed_library: Path) -> None:
+    (indexed_library / "c.bin").write_bytes(b"c" * 10)
+    verify(indexed_library)
+    update(indexed_library)
+    starts: list[tuple[int, int]] = []
+    report = verify(
+        indexed_library,
+        since=timedelta(days=1),
+        progress=CallbackProgressReporter(on_start=lambda n, size: starts.append((n, size))),
+    )
+    assert starts == [(1, 10)]
+    assert (report.verified, report.skipped) == (1, 2)

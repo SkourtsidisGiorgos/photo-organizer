@@ -79,7 +79,8 @@ photorganizer sync run "/media/me/DISK A/photos" "/media/me/DISK B/photos"
 photorganizer sync verify "/media/me/DISK A/photos" "/media/me/DISK B/photos"
 ```
 
-The first compare reads every file on both drives, which can take hours for a large library. Later
+The first compare reads every file on both drives, which can take hours for a large library. Two
+separate disks are read at the same time, at roughly 45 minutes per 250 GB for a USB hard disk. Later
 ones, and `sync verify`, only read what is new or changed: they trust files whose size and date are
 the same as last time. A failing disk can damage a file without changing either, so every few months
 run `sync compare` with `--deep-verify`, which reads everything again.
@@ -96,6 +97,20 @@ run `sync compare` with `--deep-verify`, which reads everything again.
 `--mode mirror` makes B a copy of A instead; add `--allow-delete` to also move files that are only
 on B to B's trash. A plan that looks like a mistake, such as one removing a large part of a drive or
 mirroring in the opposite direction to last time, is refused unless you add `--force`.
+
+#### A simple routine
+
+Once both drives are the same, it is easiest to let one of them lead. Import, organize, and clean only
+on drive A. Then make B follow, without having to decide about each moved or deleted file:
+
+```bash
+photorganizer sync run "/media/me/DISK A/photos" "/media/me/DISK B/photos" \
+    --mode mirror --allow-delete            # look at the plan, then add --execute
+```
+
+What this replaces or removes on B goes to B's trash. Unplug B when it is done: a drive that is always
+connected shares every power surge and mistake with the other one. Two drives in one home can still be
+lost together, so keep a third copy of what matters most somewhere else.
 
 ### Other commands
 

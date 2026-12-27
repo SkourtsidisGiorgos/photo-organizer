@@ -35,6 +35,8 @@ class RichProgressReporter:
             TimeRemainingColumn(),
         )
         self._task: TaskID | None = None
+        self._total = 1
+        self._unit_is_bytes = False
 
     def __enter__(self) -> RichProgressReporter:
         self._progress.start()
@@ -49,14 +51,14 @@ class RichProgressReporter:
         self._progress.stop()
 
     def on_start(self, total_files: int, total_bytes: int) -> None:
-        total = total_bytes if total_bytes > 0 else total_files
         self._unit_is_bytes = total_bytes > 0
-        self._task = self._progress.add_task("Working", total=max(total, 1))
+        self._total = max(total_bytes if total_bytes > 0 else total_files, 1)
+        self._task = self._progress.add_task("Working", total=self._total)
 
     def on_file(self, path: Path, bytes_done: int) -> None:
         if self._task is None:
             return
-        advance = bytes_done if getattr(self, "_unit_is_bytes", False) else 1
+        advance = bytes_done if self._unit_is_bytes else 1
         self._progress.update(self._task, advance=advance)
 
     def on_log(self, level: int, message: str) -> None:
@@ -65,7 +67,7 @@ class RichProgressReporter:
 
     def on_done(self, result: OperationResult) -> None:
         if self._task is not None:
-            self._progress.update(self._task, completed=self._progress.tasks[0].total)
+            self._progress.update(self._task, completed=self._total)
 
 
 def log_result(logger: logging.Logger, result: OperationResult) -> None:

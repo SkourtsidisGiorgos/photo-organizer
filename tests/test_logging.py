@@ -172,3 +172,32 @@ def test_no_print_in_core_modules(tmp_path: Path) -> None:
                     violations.append(f"{py_file.relative_to(core_dir)}:{i}: {line.strip()}")
 
     assert not violations, "Found print() calls in core modules:\n" + "\n".join(violations)
+
+
+def test_level_applies_to_what_is_shown_not_to_the_file(tmp_path: Path) -> None:
+    """--quiet and the Log level setting had no effect while the log file was on."""
+    shown: list[str] = []
+
+    class Panel(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            shown.append(record.getMessage())
+
+    logger = configure_logging(level=logging.WARNING, extra_handlers=[Panel()], log_dir=tmp_path)
+    events.log_and_report(logger, events.NULL_REPORTER, logging.INFO, "too quiet")
+    set_level(logging.INFO)
+    events.log_and_report(logger, events.NULL_REPORTER, logging.INFO, "now shown")
+    set_level(logging.ERROR)
+    logger.warning("hidden again")
+
+    assert shown == ["now shown"]
+    for handler in logger.handlers:
+        handler.flush()
+    text = (tmp_path / "photorganizer.log").read_text()
+    assert "too quiet" in text and "hidden again" in text
+
+
+def test_configuring_twice_does_not_print_twice(capsys: pytest.CaptureFixture[str]) -> None:
+    for _ in range(3):
+        logger = configure_logging(level=logging.INFO, rich=True)
+    logger.info("only once")
+    assert capsys.readouterr().err.count("only once") == 1

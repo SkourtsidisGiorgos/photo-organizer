@@ -34,7 +34,7 @@ from photorganizer.gui.views.dashboard import DashboardView
 from photorganizer.gui.views.duplicates import _COL_THUMB, DuplicatesReviewSection
 from photorganizer.gui.views.import_ import ImportView
 from photorganizer.gui.views.organize import OrganizeView
-from photorganizer.gui.views.settings import SettingsKey, SettingsStore
+from photorganizer.gui.views.settings import SettingsKey, SettingsStore, SettingsView
 from photorganizer.gui.views.sync import SyncView
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker, running_workers
 from photorganizer.models import OperationResult
@@ -652,3 +652,162 @@ def test_app_starts_writes_a_log_file_and_applies_the_saved_level(
     for handler in logging.getLogger("photorganizer").handlers:
         handler.flush()
     assert "Photo Organizer started." in (logs / "photorganizer.log").read_text()
+
+
+# --- Second review -------------------------------------------------------------------------
+
+
+def test_progress_beyond_two_gigabytes(qtbot) -> None:
+    seen: list[tuple[int, int]] = []
+    reporter = QtProgressReporter()
+    reporter.started.connect(lambda files, size: seen.append((files, size)))
+    reporter.progress.connect(lambda files, size: seen.append((files, size)))
+    reporter.on_start(1, 267_000_000_000)
+    reporter.on_file(Path("x"), 5_000_000_000)
+    assert seen == [(1, 267_000_000_000), (1, 5_000_000_000)]
+
+
+def test_progress_from_both_drives_arrives_on_the_ui_thread(
+    qtbot, sync_view: SyncView, drives, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sync.disks, "on_same_disk", lambda _a, _b: False)
+    for root in drives:
+        _write(root / "1.jpg", b"one")
+    threads: set[int] = set()
+    real = sync_view._on_progress
+
+    def on_progress(files: int, size: int) -> None:
+        threads.add(threading.get_ident())
+        real(files, size)
+
+    monkeypatch.setattr(sync_view, "_on_progress", on_progress)
+    _settle(qtbot, sync_view.signals.job_finished, sync_view._on_compare)
+    assert threads == {threading.get_ident()}
+
+
+def _settings_view(qtbot, shell: MainWindow, store: SettingsStore) -> SettingsView:
+    view = SettingsView(shell, store)
+    qtbot.addWidget(view.widget)
+    qtbot.waitUntil(lambda: not running_workers(), timeout=5000)
+    QApplication.processEvents()
+    return view
+
+
+def test_settings_restores_from_the_trash_off_the_ui_thread(
+    qtbot, shell: MainWindow, store: SettingsStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "lib"
+    photo = _write(root / "x.jpg", b"x")
+    operation = trash.trash(root, "clean-blur", [photo])
+    store.set(SettingsKey.LAST_TRASH_ROOT, str(root))
+    threads: list[int] = []
+    for name in ("undo", "list_operations", "trash_size"):
+
+        def spy(*args: Any, real: Any = getattr(trash, name), **kwargs: Any) -> Any:
+            threads.append(threading.get_ident())
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(trash, name, spy)
+
+    view = _settings_view(qtbot, shell, store)
+    assert view.trash_table.rowCount() == 1
+    view._on_restore(root, operation.operation_id)
+    assert not view.trash_table.isEnabled()  # no second click while it runs
+    qtbot.waitUntil(lambda: view.trash_table.isEnabled(), timeout=5000)
+
+    assert photo.read_bytes() == b"x"
+    assert "Restored 1 file(s)" in view.status_label.text()
+    assert threads and threading.get_ident() not in threads
+
+
+def test_settings_says_why_a_restore_failed(
+    qtbot, shell: MainWindow, store: SettingsStore, tmp_path: Path
+) -> None:
+    view = _settings_view(qtbot, shell, store)
+    view._on_restore(tmp_path, "gone")
+    qtbot.waitUntil(lambda: "No trash operation" in view.status_label.text(), timeout=5000)
+    assert view.trash_table.isEnabled()
+
+
+def test_settings_ignores_the_answer_for_a_folder_no_longer_chosen(
+    qtbot, shell: MainWindow, store: SettingsStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slow, fast = tmp_path / "slow", tmp_path / "fast"
+    for root in (slow, fast):
+        trash.trash(root, "clean-blur", [_write(root / f"{root.name}.jpg", b"x")])
+    view = _settings_view(qtbot, shell, store)
+    release = threading.Event()
+    real = trash.list_operations
+
+    def list_operations(root: Path) -> list[Any]:
+        if root == slow:
+            release.wait(5)
+        return real(root) if root == fast else []
+
+    monkeypatch.setattr(trash, "list_operations", list_operations)
+    view.trash_root_edit.setText(str(slow))
+    view._refresh_trash()
+    view.trash_root_edit.setText(str(fast))
+    view._refresh_trash()
+    qtbot.waitUntil(lambda: view.trash_table.rowCount() == 1, timeout=5000)
+    release.set()
+    qtbot.waitUntil(lambda: not running_workers(), timeout=5000)
+    QApplication.processEvents()
+    assert view.trash_table.rowCount() == 1
+
+
+def test_start_up_housekeeping_does_not_hold_up_the_window(
+    qtbot, shell: MainWindow, store: SettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    threads: list[int] = []
+    monkeypatch.setattr(
+        gui_app, "_purge_trash_on_start", lambda _s: threads.append(threading.get_ident())
+    )
+    done: list[bool] = []
+    gui_app._start_housekeeping(shell, store, on_done=lambda: done.append(True))
+    qtbot.waitUntil(lambda: bool(done), timeout=5000)
+    assert threads and threads[0] != threading.get_ident()
+
+
+def test_dashboard_judges_folders_by_the_template_in_settings(
+    qtbot, shell: MainWindow, store: SettingsStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from photorganizer.gui.views import dashboard as dashboard_module
+
+    used: list[str] = []
+    real = dashboard_module.stats_core.generate_report
+
+    def generate_report(root: Path, **kwargs: Any) -> Any:
+        used.append(kwargs["template"])
+        return real(root, **kwargs)
+
+    monkeypatch.setattr(dashboard_module.stats_core, "generate_report", generate_report)
+    (tmp_path / "lib").mkdir()
+    store.set(SettingsKey.ORGANIZE_TEMPLATE, "{year}/{month_name}")
+    store.set(SettingsKey.LAST_DASHBOARD_ROOT, str(tmp_path / "lib"))
+    view = DashboardView(shell, store)
+    qtbot.addWidget(view.widget)
+    if not used:
+        _settle(qtbot, view.signals.job_finished, view.refresh_btn.click)
+    assert set(used) == {"{year}/{month_name}"}
+
+
+def test_import_follows_the_pairing_setting(
+    qtbot, shell: MainWindow, store: SettingsStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from photorganizer.gui.views import import_ as import_module
+
+    used: list[bool] = []
+    real = import_module.plan_import
+
+    def plan_import(*args: Any, **kwargs: Any) -> Any:
+        used.append(kwargs["pair_companions"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(import_module, "plan_import", plan_import)
+    store.set(SettingsKey.PAIR_COMPANIONS, False)
+    _write(tmp_path / "card/x.jpg", b"x")
+    (tmp_path / "lib").mkdir()
+    view = _import_view(qtbot, shell, store, tmp_path / "card", tmp_path / "lib")
+    _settle(qtbot, view.signals.job_finished, view._on_scan)
+    assert used == [False]

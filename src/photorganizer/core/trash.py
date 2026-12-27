@@ -41,7 +41,8 @@ rather than overwriting. A file that can't be restored now stays eligible for a 
 :func:`purge` permanently deletes operations older than a retention window; it is never
 called automatically without a caller-supplied ``older_than`` — the frontends gate it on a
 user-configured retention setting. A one-line record of each purged file survives in
-``deleted.jsonl`` so sync still knows the deletion was deliberate (:func:`deleted_files`).
+``deleted.jsonl`` so sync still knows the deletion was deliberate (:func:`deleted_files`), until
+the file is back in the library (:func:`forget_deletions`).
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ import json
 import logging
 import os
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -75,6 +76,8 @@ _JOURNAL_NAME: Final = "added.jsonl"
 _DELETED_LOG: Final = "deleted.jsonl"
 _TMP_SUFFIX: Final = ".trash-tmp"
 _HASH_CHUNK: Final = 1 << 20
+#: Checksums in the manifest are compared with the content index's, so they must match its size.
+_INDEX_DIGEST_SIZE: Final = 32
 
 TrashFileStatus = Literal["pending", "trashed", "failed", "restored"]
 TrashBackendName = Literal["managed", "os"]
@@ -444,6 +447,7 @@ def _read_lines(path: Path) -> list[dict[str, object]]:
 def _read_manifest(root: Path, operation_dir: Path) -> TrashManifest:
     """The manifest as recorded on disk, including entries still in the session journal."""
     data = json.loads((operation_dir / _MANIFEST_NAME).read_text(encoding="utf-8"))
+    data["operation_id"] = operation_dir.name  # purge deletes the folder this names
     manifest = TrashManifest.from_json(root, data)
     for record in _read_lines(operation_dir / _JOURNAL_NAME):
         manifest.files.append(TrashedFile.from_json(record, root, operation_dir))
@@ -768,7 +772,9 @@ def purge(
         op_dir = root / _PHOTORGANIZER_DIR / _TRASH_DIR / summary.operation_id
         try:
             if _is_deliberate_deletion(summary.kind):
-                _remember_deletions(root, _load_manifest(root, summary.operation_id))
+                manifest = _load_manifest(root, summary.operation_id)
+                _add_missing_checksums(manifest)
+                _remember_deletions(root, manifest)
             shutil.rmtree(op_dir)
         except OSError as exc:
             report.failed.append(summary.operation_id)
@@ -800,33 +806,101 @@ def _is_deliberate_deletion(kind: str) -> bool:
     return kind.startswith(("clean", "dedupe"))
 
 
+def _add_missing_checksums(manifest: TrashManifest) -> None:
+    """Hash trashed files whose content was unknown when they were deleted, and save that.
+
+    Cleaning up a library before its first index would otherwise go unrecorded, and the next
+    sync would bring every deleted file back from the other drive.
+    """
+    missing = [
+        e
+        for e in manifest.files
+        if e.status == "trashed" and e.checksum is None and e.trash_path is not None
+    ]
+    if not missing:
+        return
+    logger.info("Hashing %d file(s) in the trash (%s)", len(missing), manifest.operation_id)
+    for entry in missing:
+        assert entry.trash_path is not None
+        with contextlib.suppress(OSError):
+            entry.checksum = _index_checksum(entry.trash_path)
+    _write_manifest(manifest)
+
+
+def _index_checksum(path: Path) -> str:
+    """The checksum the content index would record for ``path``."""
+    h = hashlib.blake2b(digest_size=_INDEX_DIGEST_SIZE)
+    with path.open("rb") as f:
+        while chunk := f.read(_HASH_CHUNK):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _remember_deletions(root: Path, manifest: TrashManifest) -> None:
     for entry in manifest.files:
         if entry.status == "trashed" and entry.checksum is not None:
             _append_line(
                 root / _PHOTORGANIZER_DIR / _DELETED_LOG,
-                {"path": _portable(entry.original_path, root), "checksum": entry.checksum},
+                {
+                    "path": _portable(entry.original_path, root),
+                    "checksum": entry.checksum,
+                    "deleted_at": manifest.created_at.isoformat(),
+                },
             )
+
+
+def forget_deletions(root: Path, files: Iterable[tuple[str, str]]) -> None:
+    """Record that deleted files, given as ``(relative path, checksum)``, are in the library again.
+
+    From now on :func:`deleted_files` leaves them out, unless they are deleted once more.
+    """
+    now = datetime.now(UTC).isoformat()
+    for path, checksum in files:
+        _append_line(
+            root / _PHOTORGANIZER_DIR / _DELETED_LOG,
+            {"path": path, "checksum": checksum, "returned_at": now},
+        )
 
 
 def deleted_files(root: Path) -> set[tuple[str, str]]:
     """``(relative path, checksum)`` of every file deliberately deleted from this library.
 
-    Covers operations still in the trash and ones already purged; restored files drop out.
-    Files trashed without a known checksum are left out — sync then treats the other drive's
-    copy as something to bring back, which is the safe way to be wrong.
+    Covers operations still in the trash and ones already purged. Files that were restored or
+    otherwise came back since (see :func:`forget_deletions`) drop out. A trashed file that can't
+    be read is left out too — sync then treats the other drive's copy as something to bring back,
+    which is the safe way to be wrong.
     """
-    result = {
-        (str(record.get("path")), str(record.get("checksum")))
-        for record in _read_lines(root / _PHOTORGANIZER_DIR / _DELETED_LOG)
-    }
+    deleted: dict[tuple[str, str], datetime] = {}
+    returned: dict[tuple[str, str], datetime] = {}
+
+    def note(times: dict[tuple[str, str], datetime], key: tuple[str, str], when: datetime) -> None:
+        times[key] = max(when, times.get(key, when))
+
+    for record in _read_lines(root / _PHOTORGANIZER_DIR / _DELETED_LOG):
+        key = (str(record.get("path")), str(record.get("checksum")))
+        if "returned_at" in record:
+            note(returned, key, _parse_time(record["returned_at"]))
+        else:
+            note(deleted, key, _parse_time(record.get("deleted_at")))
     for summary in list_operations(root):
         if not _is_deliberate_deletion(summary.kind):
             continue
-        for entry in _load_manifest(root, summary.operation_id).files:
+        manifest = _load_manifest(root, summary.operation_id)
+        _add_missing_checksums(manifest)
+        for entry in manifest.files:
             if entry.status == "trashed" and entry.checksum is not None:
-                result.add((str(_portable(entry.original_path, root)), entry.checksum))
-    return result
+                key = (str(_portable(entry.original_path, root)), entry.checksum)
+                note(deleted, key, manifest.created_at)
+    return {k for k, when in deleted.items() if k not in returned or returned[k] < when}
+
+
+def _parse_time(value: object) -> datetime:
+    """An ISO time from a log line; the distant past if it is missing or unreadable."""
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return datetime.min.replace(tzinfo=UTC)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 def trash_size(root: Path) -> int:

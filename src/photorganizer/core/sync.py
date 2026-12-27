@@ -25,15 +25,17 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import threading
 import time
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal, get_args
 
-from photorganizer.core import index, library, trash
+from photorganizer.core import disks, index, library, trash
 from photorganizer.core.fileops import VerifyFailedError, check_free_space, copy_verified
 from photorganizer.core.index import CancellableToken, IndexDB, IndexEntry
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
@@ -411,24 +413,115 @@ class _Side:
         return _state_from(self.entries.get(rel), self.corrupt.get(rel))
 
 
-def _examine(
-    root: Path, *, deep_verify: bool, progress: ProgressReporter, token: CancellableToken
-) -> _Side:
-    """Bring one library's index up to date and collect what could not be read."""
-    side = _Side(root)
-    log_and_report(logger, progress, logging.INFO, f"Refreshing index: {root}")
-    update_report = index.update(root, progress=progress, is_cancelled=token)
-    side.unreadable_files.update(update_report.failed_files)
-    side.unreadable_dirs = update_report.unreadable_dirs
+class _StopTogether:
+    """Cancels two jobs that run side by side: on request, or because one of them failed."""
 
-    if deep_verify and not token.is_cancelled():
-        log_and_report(logger, progress, logging.INFO, f"Deep-verifying: {root}")
-        verify_report = index.verify(root, progress=progress, is_cancelled=token)
-        side.corrupt = {c.relative_path: c.actual_digest for c in verify_report.corrupted_files}
-        side.unreadable_files.update(verify_report.unreadable_files)
+    def __init__(self, requested: CancellableToken) -> None:
+        self._requested = requested
+        self._failed = threading.Event()
 
-    side.entries = _load_entries(root)
-    return side
+    def fail(self) -> None:
+        self._failed.set()
+
+    def is_cancelled(self) -> bool:
+        return self._failed.is_set() or self._requested.is_cancelled()
+
+
+class _SharedProgress:
+    """Shows two jobs that run side by side as one: totals added up, reported once."""
+
+    def __init__(self, target: ProgressReporter) -> None:
+        self._target = target
+        self._lock = threading.Lock()
+        self._starts: list[tuple[int, int]] = []
+        self._early: list[tuple[Path, int]] = []
+        self._results: list[OperationResult] = []
+
+    def on_start(self, total_files: int, total_bytes: int) -> None:
+        with self._lock:
+            self._starts.append((total_files, total_bytes))
+            if len(self._starts) == 2:
+                (files_a, bytes_a), (files_b, bytes_b) = self._starts
+                self._target.on_start(files_a + files_b, bytes_a + bytes_b)
+                for path, size in self._early:
+                    self._target.on_file(path, size)
+
+    def on_file(self, path: Path, bytes_done: int) -> None:
+        with self._lock:
+            if len(self._starts) < 2:  # the other job is still counting its files
+                self._early.append((path, bytes_done))
+            else:
+                self._target.on_file(path, bytes_done)
+
+    def on_log(self, level: int, message: str) -> None:
+        with self._lock:
+            self._target.on_log(level, message)
+
+    def on_done(self, result: OperationResult) -> None:
+        with self._lock:
+            self._results.append(result)
+            if len(self._results) == 2:
+                a, b = self._results
+                self._target.on_done(
+                    OperationResult(
+                        processed=a.processed + b.processed,
+                        skipped=a.skipped + b.skipped,
+                        failed=a.failed + b.failed,
+                        total_bytes=a.total_bytes + b.total_bytes,
+                        duration_seconds=max(a.duration_seconds, b.duration_seconds),
+                        failed_files=a.failed_files + b.failed_files,
+                    )
+                )
+
+
+def _on_both(
+    job: Callable[[_Side, ProgressReporter, CancellableToken], None],
+    sides: tuple[_Side, _Side],
+    *,
+    progress: ProgressReporter,
+    token: CancellableToken,
+    together: bool,
+) -> None:
+    """Run ``job`` for each library, at the same time if they are on different disks."""
+    if not together:
+        for side in sides:
+            job(side, progress, token)
+        return
+
+    stop = _StopTogether(token)
+    shared = _SharedProgress(progress)
+
+    def run(side: _Side) -> None:
+        try:
+            job(side, shared, stop)
+        except BaseException:
+            stop.fail()  # no point in reading the other drive for another hour
+            raise
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="compare") as pool:
+        running = [pool.submit(run, side) for side in sides]
+        try:
+            for future in running:
+                future.result()
+        except BaseException:  # including Ctrl+C, which only the main thread sees
+            stop.fail()
+            raise
+
+
+def _refresh(side: _Side, progress: ProgressReporter, token: CancellableToken) -> None:
+    """Bring one library's index up to date and note what could not be read."""
+    log_and_report(logger, progress, logging.INFO, f"Refreshing index: {side.root}")
+    report = index.update(side.root, progress=progress, is_cancelled=token)
+    side.unreadable_files.update(report.failed_files)
+    side.unreadable_dirs = report.unreadable_dirs
+
+
+def _deep_verify(side: _Side, progress: ProgressReporter, token: CancellableToken) -> None:
+    """Re-hash one library and note which files no longer match their checksum."""
+    log_and_report(logger, progress, logging.INFO, f"Deep-verifying: {side.root}")
+    report = index.verify(side.root, progress=progress, is_cancelled=token)
+    side.corrupt = {c.relative_path: c.actual_digest for c in report.corrupted_files}
+    side.unreadable_files.update(report.unreadable_files)
 
 
 def _pair_moves(only_a: Iterable[str], only_b: Iterable[str], a: _Side, b: _Side) -> dict[str, str]:
@@ -493,8 +586,20 @@ def compare(
     _check_roots(root_a, root_b)
     id_a, id_b = library.identify_pair(root_a, root_b)
 
-    a = _examine(root_a, deep_verify=deep_verify, progress=progress, token=token)
-    b = _examine(root_b, deep_verify=deep_verify, progress=progress, token=token)
+    same_disk = disks.on_same_disk(root_a, root_b)
+    if same_disk:
+        log_and_report(
+            logger,
+            progress,
+            logging.WARNING,
+            "Both folders are on the same disk. If it fails, both copies are gone.",
+        )
+
+    a, b = _Side(root_a), _Side(root_b)
+    for job in (_refresh, _deep_verify) if deep_verify else (_refresh,):
+        if not token.is_cancelled():
+            _on_both(job, (a, b), progress=progress, token=token, together=same_disk is False)
+    a.entries, b.entries = _load_entries(root_a), _load_entries(root_b)
 
     diff = LibraryDiff(
         root_a=root_a,
@@ -514,9 +619,11 @@ def compare(
     only_b = paths_b - paths_a - unreadable
     moves = _pair_moves(only_a - conflicted, only_b - conflicted, a, b)
     moved_away = set(moves.values())
-    deleted_a = trash.deleted_files(root_a)
-    deleted_b = trash.deleted_files(root_b)
+    deleted_a = trash.deleted_files(root_a) if diff.complete else set()
+    deleted_b = trash.deleted_files(root_b) if diff.complete else set()
 
+    returned_a: list[tuple[str, str]] = []
+    returned_b: list[tuple[str, str]] = []
     for rel in sorted(all_paths - moved_away):
         ea, eb = a.entries.get(rel), b.entries.get(rel)
         path_in_b: str | None = None
@@ -542,6 +649,10 @@ def compare(
             status = "deleted_in_a" if deleted else "missing_in_a"
         else:
             status = "identical" if ea.digest == eb.digest else "mismatch"
+            if (key := (rel, ea.digest.hex())) in deleted_a:
+                returned_a.append(key)
+            if (key := (rel, eb.digest.hex())) in deleted_b:
+                returned_b.append(key)
 
         diff.entries.append(
             DiffEntry(
@@ -553,6 +664,10 @@ def compare(
                 unreadable_on=unreadable_on,
             )
         )
+
+    # Deleted once, but back since: if it disappears again, that is a loss, not a decision.
+    trash.forget_deletions(root_a, returned_a)
+    trash.forget_deletions(root_b, returned_b)
 
     unreadable_total = len(unreadable) + len(a.unreadable_dirs) + len(b.unreadable_dirs)
     if unreadable_total:
@@ -946,6 +1061,8 @@ class _Executor:
         db = self._db(dest_root)
         db.upsert(landed)
         db.commit()
+        if item.reason in ("deleted_in_a", "deleted_in_b"):
+            trash.forget_deletions(dest_root, [(item.relative_path, item.expected_digest.hex())])
 
         if overwrite:
             self._report.overwritten += 1

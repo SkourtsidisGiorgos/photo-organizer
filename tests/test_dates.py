@@ -133,3 +133,23 @@ def test_exiftool_probed_once(monkeypatch: pytest.MonkeyPatch) -> None:
     assert dates._exiftool_is_available() is True
     assert dates._exiftool_is_available() is True
     assert calls["n"] == 1  # probed only once despite two calls
+
+
+@pytest.mark.parametrize(
+    "clock", ["1980:01:01 00:07:12", "1970:01:01 00:00:00", "2098:05:05 10:00:00"]
+)
+def test_unset_camera_clock_is_not_a_capture_date(tmp_path: Path, clock: str) -> None:
+    """Such a photo used to be filed under 1980/01 even with the real date in its name."""
+    when = datetime.strptime(clock, "%Y:%m:%d %H:%M:%S")
+    path = tmp_path / "IMG_20230704_101112.jpg"
+    _write_jpeg(path, exif_dt=when)
+
+    result = dates.resolve_taken_date(path)
+
+    assert (result.taken, result.source) == (datetime(2023, 7, 4, 10, 11, 12), "filename")
+
+
+def test_hand_dated_scan_of_an_old_print_keeps_its_date(tmp_path: Path) -> None:
+    path = tmp_path / "wedding.jpg"
+    _write_jpeg(path, exif_dt=datetime(1974, 6, 15, 12))
+    assert dates.resolve_taken_date(path).taken == datetime(1974, 6, 15, 12)

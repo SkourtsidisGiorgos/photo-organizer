@@ -23,12 +23,28 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
 - **Gallery**: portrait photos are shown upright.
 - **App**: closing the window during a job no longer crashes; results of old jobs no longer reach
   closed screens; Cancel works in Clean, Duplicates and Convert; the log file is written.
+- **Sync** remembers what you cleaned up before the first compare, and a file that was deleted once,
+  came back, and then got lost counts as lost again.
+- **Import** keeps a RAW and its JPG, or a Live Photo and its video, under one name even when that
+  name has to change. Apart, one half could be taken for part of a different photo.
+- **Dates**: photos from a camera whose clock was never set (1970, 1980, or a year in the future) are
+  dated by file name or file time instead.
+- **Dashboard** and `stats` judge misplaced files by your folder template, not always by `YEAR/MM`.
+- **Settings** and the start-up clean-up no longer freeze the window while they read a drive.
+- `--quiet` and the "Log level" setting work again.
+- A damaged, busy, or read-only index is explained in one line. `index verify` without an index says
+  that nothing was checked instead of passing. File names with square brackets are shown in full.
 
 ### Added
 
 - `sync run --layout`, `--deleted`, `--force`; `convert --overwrite`; `import --template`.
 - The app's Sync screen shows moved, deleted and unreadable files, can re-read every file, and asks
   again before running a plan that looks like a mistake.
+- Compare reads both drives at the same time when they are separate disks, which takes about half as
+  long, and warns when both folders are on the same disk.
+- Files that only moved to another folder are recognised, so reorganizing no longer means reading the
+  whole library again. They keep the checksum from when they were known to be good.
+- `stats --template` and `import --no-pair-companions`.
 - More formats, including HEIC, WebP, TIFF, AVIF, CR3, M4V, 3GP and MTS.
 
 ### Changed

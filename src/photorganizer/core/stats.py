@@ -26,7 +26,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from photorganizer.core import index as index_module
-from photorganizer.core import trash
+from photorganizer.core import templates, trash
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.index import CancellableToken, IndexDB, IndexEntry
 from photorganizer.core.scan import find_unsupported, scan_to_list
@@ -124,7 +124,7 @@ class Inventory:
 class StructureHealth:
     """Files that don't belong where they are."""
 
-    #: Files whose actual folder isn't ``YEAR/MM/`` for their resolved capture date.
+    #: Files whose actual folder isn't the one the folder template gives their capture date.
     misplaced_count: int = 0
     misplaced_bytes: int = 0
     misplaced_examples: list[str] = field(default_factory=list)
@@ -162,7 +162,7 @@ class StorageHealth:
     never_verified_count: int = 0
     stale_verify_count: int = 0
     stale_verify_days: int = _DEFAULT_STALE_VERIFY_DAYS
-    #: Files on disk the index hasn't hashed yet (new or changed since the last update).
+    #: Files added, changed, or removed since the index was last updated.
     pending_files: int = 0
     #: ``True`` iff ``pending_files > 0`` — i.e. these stats may already be stale.
     index_stale: bool = False
@@ -351,20 +351,29 @@ def _build_structure_health(
     dated: list[_Entry],
     foreign: tuple[int, int, list[str]],
     example_limit: int,
+    template: str,
 ) -> StructureHealth:
     foreign_count, foreign_bytes, foreign_examples = foreign
     sh = StructureHealth(
         foreign_count=foreign_count, foreign_bytes=foreign_bytes, foreign_examples=foreign_examples
     )
     examples: list[str] = []
+
+    # A RAW, its JPG, and a Live Photo's video are filed together, under the kind of the first.
+    kinds_of: dict[str, set[MediaKind]] = {}
+    for e in dated:
+        kinds_of.setdefault(e.relative_path.rpartition(".")[0], set()).add(e.kind)
+
+    def expected_folders(e: _Entry) -> set[str]:
+        assert e.taken is not None
+        kinds = kinds_of[e.relative_path.rpartition(".")[0]]
+        return {templates.render_template(template, e.taken, kind).as_posix() for kind in kinds}
+
     for e in dated:
         if e.taken is None or _is_suspicious(e.taken):
             continue  # can't judge placement against a date we don't trust
-        expected = f"{e.taken.year}/{e.taken.month:02d}"
         actual = PurePosixPath(e.relative_path).parent.as_posix()
-        if actual == ".":
-            actual = ""
-        if actual != expected:
+        if actual not in expected_folders(e):
             sh.misplaced_count += 1
             sh.misplaced_bytes += e.size
             examples.append(e.relative_path)
@@ -406,7 +415,9 @@ def _build_storage_health(
         last_index_update=idx_status.last_update,
         last_verify=idx_status.last_verify,
         stale_verify_days=stale_verify_days,
-        pending_files=idx_status.pending_new + idx_status.pending_changed,
+        pending_files=(
+            idx_status.pending_new + idx_status.pending_changed + idx_status.missing_files
+        ),
     )
     sh.index_stale = sh.pending_files > 0
 
@@ -462,6 +473,7 @@ def generate_report(
     *,
     stale_verify_days: int = _DEFAULT_STALE_VERIFY_DAYS,
     example_limit: int = _DEFAULT_EXAMPLE_LIMIT,
+    template: str = templates.DEFAULT_TEMPLATE,
     progress: ProgressReporter = NULL_REPORTER,
     is_cancelled: CancellableToken | None = None,
 ) -> LibraryReport:
@@ -469,8 +481,10 @@ def generate_report(
 
     Uses the content index (instant: cached hashes/dates plus one cheap stat-walk) when
     present; otherwise falls back to a live scan that resolves each file's date on the fly
-    (slower — reports progress and honors ``is_cancelled``). Never writes anything.
+    (slower — reports progress and honors ``is_cancelled``). Files count as misplaced if they are
+    not in the folder ``template`` gives them. Never writes anything.
     """
+    templates.validate_template(template)
     token = is_cancelled if is_cancelled is not None else _NULL_TOKEN
     idx_status = index_module.status(root)
     has_index = index_module.index_exists(root)
@@ -500,7 +514,7 @@ def generate_report(
     foreign = _scan_foreign_files(root, example_limit)
 
     inventory = _build_inventory(dated)
-    structure = _build_structure_health(dated, foreign, example_limit)
+    structure = _build_structure_health(dated, foreign, example_limit, template)
     dates_health = _build_date_health(dated, unresolved, example_limit)
     storage = _build_storage_health(root, idx_status, has_index, entries, stale_verify_days)
     duplicates = _build_duplicate_estimate(entries)
@@ -731,7 +745,7 @@ def render_markdown(report: LibraryReport) -> str:
 
     lines += ["", "## Structure health", ""]
     lines.append(
-        f"- **{report.structure.misplaced_count:,}** file(s) outside their YEAR/MM folder "
+        f"- **{report.structure.misplaced_count:,}** file(s) not in the folder for their date "
         f"({humanize.naturalsize(report.structure.misplaced_bytes)})"
     )
     lines.append(

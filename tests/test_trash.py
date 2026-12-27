@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 from pathlib import Path
 
@@ -467,4 +468,8 @@ def test_deleted_files_ignores_superseded_and_restored_ones(tmp_path: Path) -> N
     trash.undo(tmp_path, undone.operation_id)
     trash.trash(tmp_path, "clean-blur", [paths["unknown"]])
 
-    assert trash.deleted_files(tmp_path) == {("cleaned.jpg", "c1"), ("deduped.jpg", "c2")}
+    assert trash.deleted_files(tmp_path) == {
+        ("cleaned.jpg", "c1"),
+        ("deduped.jpg", "c2"),
+        ("unknown.jpg", hashlib.blake2b(b"unknown", digest_size=32).hexdigest()),
+    }

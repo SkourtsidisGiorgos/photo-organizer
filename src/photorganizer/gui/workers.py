@@ -60,10 +60,11 @@ class QtProgressReporter(QObject):
     signal. Connect these to slots on the main thread to drive the progress bar and status.
     """
 
+    # Not Signal(int, int): that is a 32-bit int, and overflows beyond 2 GB.
     #: Emitted once at the start with ``(total_files, total_bytes)``.
-    started = Signal(int, int)
+    started = Signal(object, object)
     #: Emitted after each file with cumulative ``(files_done, bytes_done)``.
-    progress = Signal(int, int)
+    progress = Signal(object, object)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)

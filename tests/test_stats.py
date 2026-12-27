@@ -131,19 +131,19 @@ def test_suspicious_dates_excluded_from_range_but_flagged(
 ) -> None:
     """A bad-EXIF (pre-1990) date doesn't skew the range, but is flagged in date health."""
     make_jpeg(tmp_path / "2020" / "01" / "normal.jpg", dt=datetime(2020, 1, 1))
-    make_jpeg(tmp_path / "1970" / "01" / "bad_exif.jpg", dt=datetime(1970, 1, 1))
+    make_jpeg(tmp_path / "1975" / "01" / "bad_exif.jpg", dt=datetime(1975, 1, 1))
     index_module.update(tmp_path)
 
     report = stats.generate_report(tmp_path)
 
     assert report.inventory.oldest_taken is not None
-    assert report.inventory.oldest_taken.year == 2020  # 1970 excluded from the range
+    assert report.inventory.oldest_taken.year == 2020  # 1975 excluded from the range
     assert report.dates.suspicious_count == 1
-    assert "1970/01/bad_exif.jpg" in report.dates.suspicious_examples
+    assert "1975/01/bad_exif.jpg" in report.dates.suspicious_examples
     # Suspicious files are also excluded from the year/month breakdown entirely.
-    assert all(y.year != 1970 for y in report.inventory.by_year)
+    assert all(y.year != 1975 for y in report.inventory.by_year)
     # ...and from the misplaced-files check (we can't judge placement against a bad date).
-    assert "1970/01/bad_exif.jpg" not in report.structure.misplaced_examples
+    assert "1975/01/bad_exif.jpg" not in report.structure.misplaced_examples
 
 
 def test_empty_library(tmp_path: Path) -> None:
@@ -203,3 +203,20 @@ def test_generate_report_does_not_write_anything(seeded_library: Path) -> None:
     assert before == after
     # And no index/state directory was created as a side effect.
     assert not (seeded_library / ".photorganizer").exists()
+
+
+def test_misplaced_is_judged_by_the_template_in_use(make_jpeg: callable, tmp_path: Path) -> None:
+    make_jpeg(tmp_path / "2020/May/right.jpg", dt=datetime(2020, 5, 1))
+    make_jpeg(tmp_path / "2020/05/wrong.jpg", dt=datetime(2020, 5, 1))
+
+    report = stats.generate_report(tmp_path, template="{year}/{month_name}")
+
+    assert report.structure.misplaced_examples == ["2020/05/wrong.jpg"]
+
+
+def test_files_deleted_since_the_index_make_it_stale(seeded_library: Path) -> None:
+    index_module.update(seeded_library)
+    assert not stats.generate_report(seeded_library).storage.index_stale
+    (seeded_library / "2020/05/dup_b.jpg").unlink()
+    report = stats.generate_report(seeded_library)
+    assert (report.storage.pending_files, report.storage.index_stale) == (1, True)
