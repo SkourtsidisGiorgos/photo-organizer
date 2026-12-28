@@ -16,7 +16,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from photorganizer.core import trash
+from photorganizer.core import history, trash
 from photorganizer.core.index import checksum, digest_lookup
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
 
@@ -140,6 +140,7 @@ def delete_selected(
     checksums = _known_checksums(root, files)
     report = RemoveReport(library=_trash_on(root, files, checksums.get, reporter))
     if other_root is None:
+        _note(report)
         return report
 
     copies: dict[Path, str] = {}
@@ -160,7 +161,16 @@ def delete_selected(
         else:
             report.different_on_other.append(relative.as_posix())
     report.other = _trash_on(other_root, list(copies), copies.get, reporter)
+    _note(report)
     return report
+
+
+def _note(report: RemoveReport) -> None:
+    drives = [d for d in (report.library, report.other) if d is not None and d.deleted]
+    if drives:
+        where = [f"{history.count(len(d.deleted))} from {history.names(d.root)}" for d in drives]
+        text = f"Deleted {' and '.join(where)} (moved to the trash)."
+        history.note(text, *(d.root for d in drives))
 
 
 def undo(report: RemoveReport, *, reporter: ProgressReporter = NULL_REPORTER) -> trash.UndoReport:

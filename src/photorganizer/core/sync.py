@@ -36,7 +36,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, Literal, get_args
 
-from photorganizer.core import disks, index, library, trash
+from photorganizer.core import disks, history, index, library, phone, trash
 from photorganizer.core.fileops import (
     LandedFiles,
     VerifyFailedError,
@@ -704,6 +704,7 @@ def compare(
         log_and_report(logger, progress, logging.WARNING, "Compare cancelled — diff is incomplete")
     elif diff.is_identical and diff.entries:
         _record_sync(root_a, root_b)
+        _share_records(root_a, root_b)
     return diff
 
 
@@ -713,6 +714,42 @@ def _record_sync(root_a: Path, root_b: Path) -> None:
         library.record_sync(root_a, root_b)
     except OSError as exc:  # only a reminder will come too early
         logger.warning("Can't write down the time of this sync: %s", exc)
+
+
+def _share_records(root_a: Path, root_b: Path, *, both_ways: bool = True) -> None:
+    """Give each drive what the other one remembers, so that either can replace the other.
+
+    A drive that was mirrored onto gives nothing back: what only it had is no longer wanted.
+    """
+    for source, dest in ((root_a, root_b), (root_b, root_a)):
+        try:
+            history.copy_missing(source, dest)
+            if both_ways or source == root_a:
+                phone.copy_missing_records(source, dest)
+        except OSError as exc:  # the photos are fine; the next sync tries again
+            logger.warning("Can't share what %s remembers with %s: %s", source, dest, exc)
+
+
+def _note(sync_plan: SyncPlan, report: SyncReport) -> None:
+    """Add a line to the history of both drives if this sync did anything."""
+    done = [
+        f"{number:,} {what}"
+        for number, what in (
+            (report.copied, "copied"),
+            (report.overwritten, "replaced"),
+            (report.moved, "moved to another folder"),
+            (report.quarantined, "deleted (moved to the trash)"),
+            (report.failed, "failed"),
+        )
+        if number
+    ]
+    if not done:
+        return
+    roots = (sync_plan.root_a, sync_plan.root_b)
+    text = f"Sync of {history.names(*roots)}. Files: {', '.join(done)}."
+    if report.cancelled:
+        text += " Stopped before the end."
+    history.note(text, *roots, problem=report.failed > 0)
 
 
 def _came_in_since(root: Path, moment: datetime | None) -> bool:
@@ -1273,6 +1310,9 @@ def execute(
         )
     elif not (report.failed or report.unreadable or late):
         _record_sync(sync_plan.root_a, sync_plan.root_b)
+    _note(sync_plan, report)
+    if not report.cancelled:
+        _share_records(sync_plan.root_a, sync_plan.root_b, both_ways=sync_plan.mode != "mirror")
     progress.on_done(
         OperationResult(
             processed=report.copied + report.overwritten + report.moved + report.quarantined,

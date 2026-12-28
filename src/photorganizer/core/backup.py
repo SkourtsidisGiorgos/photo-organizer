@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal
 
-from photorganizer.core import disks, index, phone, phone_space, sync, templates
+from photorganizer.core import disks, history, index, phone, phone_space, sync, templates
 from photorganizer.core.index import CancellableToken
 from photorganizer.events import NULL_REPORTER, ProgressReporter
 
@@ -151,6 +151,17 @@ def _sync(
     return not report.failed
 
 
+def _note_if_nothing_new(library: Path, other: Path, result: BackupResult, synced: bool) -> None:
+    """The import and the sync write to the history themselves, but only if they did something."""
+    if result.synced is None or not synced or result.synced.copied:
+        return
+    if result.imported is not None and result.imported.imported:
+        return
+    same = f"{history.names(library, other)} have the same files."
+    text = f"Backup: nothing new to copy. {' '.join(result.attention) or same}"
+    history.note(text, library, other, problem=bool(result.attention))
+
+
 def back_up(
     library: Path,
     other: Path,
@@ -181,6 +192,7 @@ def back_up(
     result = BackupResult()
     _import(library, groups, template, pair_companions, result, on_step, reporter, token)
     synced = not token.is_cancelled() and _sync(library, other, result, on_step, reporter, token)
+    _note_if_nothing_new(library, other, result, synced)
     if token.is_cancelled():
         result.cancelled = True
         return result

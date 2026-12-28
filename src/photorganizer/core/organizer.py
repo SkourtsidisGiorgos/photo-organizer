@@ -38,7 +38,7 @@ from pathlib import Path, PurePosixPath
 import humanize
 import psutil
 
-from photorganizer.core import index, templates
+from photorganizer.core import history, index, templates
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.fileops import (
     DestinationExistsError,
@@ -292,6 +292,14 @@ class Organizer:
 
         result.duration_seconds = time.time() - start
         self._log_summary(result, reporter)
+        if not self.dry_run and (result.processed or result.failed):
+            text = (
+                f"{history.count(result.processed)} {'moved' if self.move_files else 'copied'} "
+                f"into date folders from {self.source_dir}."
+            )
+            if result.failed:
+                text += f" {history.count(result.failed)} failed."
+            history.note(text, self.dest_dir, problem=result.failed > 0)
         reporter.on_done(result)
         return result
 

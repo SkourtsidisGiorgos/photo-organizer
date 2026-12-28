@@ -32,6 +32,7 @@ from photorganizer.core import (
     clean,
     convert,
     disks,
+    history,
     phone,
     phone_space,
     plugged,
@@ -901,6 +902,31 @@ def drives_command(
         console.print(f"[{'red' if reminder.urgent else 'yellow'}]{escape(reminder.text)}[/]")
     if any(reminder.urgent for reminder in due):
         raise typer.Exit(code=1)
+
+
+@app.command("history")
+def history_command(
+    roots: list[Path] = typer.Argument(
+        None, help="Library roots. Default: the libraries on all connected drives."
+    ),
+    limit: int = typer.Option(20, "--limit", "-n", min=1, help="How many lines to show."),
+) -> None:
+    """Show what was done with the photos, newest first."""
+    found = roots or find_on_drives(disks.external_drives())
+    if not found:
+        console.print("No library found on a connected drive. Pass its folder.")
+        raise typer.Exit(code=1)
+    for root in found:
+        _require_dir(root)
+    events = history.read(*found)
+    for event in events[:limit]:
+        when = event.at.astimezone().strftime("%Y-%m-%d %H:%M")
+        text = escape(f"{when}  {event.text}")
+        console.print(f"[yellow]{text}[/]" if event.problem else text, soft_wrap=True)
+    if len(events) > limit:
+        console.print(f"{len(events) - limit:,} older line(s). Use --limit to see more.")
+    if not events:
+        console.print("Nothing here yet.")
 
 
 @app.command("eject")

@@ -22,7 +22,9 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Final
 
-from photorganizer.core import disks, index, phone
+import humanize
+
+from photorganizer.core import disks, history, index, phone
 from photorganizer.core.index import CancellableToken
 from photorganizer.core.phone import (
     ImportRecord,
@@ -312,6 +314,13 @@ def free_space(
         logging.WARNING if result.kept or result.stopped else logging.INFO,
         f"Deleted {result.deleted} file(s) from {plan.phone.name}, {len(result.kept)} kept.",
     )
+    if result.deleted:
+        text = (
+            f"{history.count(result.deleted)} deleted from {plan.phone.name}, "
+            f"{humanize.naturalsize(result.freed_bytes)} freed. "
+            f"{history.names(plan.library, plan.other)} have them."
+        )
+        history.note(text, plan.library, plan.other)
     return result
 
 

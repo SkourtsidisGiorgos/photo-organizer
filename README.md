@@ -102,8 +102,13 @@ within a day.
 still uses a drive, it says which one. A drive that is unplugged while it is in use is marked as "not closed
 properly", and Linux doesn't open it the next time. The page then says so, and can repair it after asking you.
 
+The **History** page lists what was done with your photos: imports, syncs, deletions, checks. The list is saved
+on both drives, and each sync gives either drive the lines of the other one. It is only for you to read. What has
+to be copied is always found out by comparing the drives. A sync also shares the list of files that came from
+your phone, so if one drive fails, the other one knows what was imported before and what you deleted on purpose.
+
 In a terminal, `photorganizer drives` shows the same state and reminders, and exits with 1 if something is
-urgent. `photorganizer eject` removes the drives safely.
+urgent. `photorganizer eject` removes the drives safely, and `photorganizer history` shows the history.
 
 The health of a drive comes from the drive itself (S.M.A.R.T., through UDisks on Linux). A few damaged spots
 that the drive has replaced are normal, as long as their number stays the same. The app remembers the number

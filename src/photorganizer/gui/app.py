@@ -45,6 +45,7 @@ _SECTIONS = (
     "Clean",
     "Convert",
     "Sync",
+    "History",
     "Settings",
 )
 
@@ -58,6 +59,7 @@ _SECTION_ICONS = {
     "Clean": "🧹",
     "Convert": "🔄",
     "Sync": "🔁",
+    "History": "🕘",
     "Settings": "⚙",
 }
 
@@ -690,6 +692,7 @@ def main() -> int:
     from .views.convert import ConvertView
     from .views.dashboard import DashboardView
     from .views.gallery import GalleryView
+    from .views.history import HistoryView
     from .views.import_ import ImportView
     from .views.organize import OrganizeView
     from .views.settings import LOG_LEVELS, SettingsKey, SettingsStore, SettingsView
@@ -741,6 +744,9 @@ def main() -> int:
             sync_view.show_diff(diff)
 
     backup.open_sync = _open_sync
+
+    history = HistoryView(window, store)
+    window.replace_view("History", history.widget)
 
     settings = SettingsView(window, store)
     window.replace_view("Settings", settings.widget)

@@ -27,6 +27,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, Protocol, runtime_checkable
 
+from photorganizer.core import history
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.scan import STATE_DIR, walk_files
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
@@ -817,6 +818,18 @@ def verify(
         db.commit()
 
     report.duration_seconds = time.time() - start
+    bad = report.corrupted + report.unreadable
+    if report.verified or bad:
+        text = (
+            f"Check for damage on {history.names(root)}: {history.count(report.verified)} fine, "
+            f"{report.corrupted:,} damaged, {report.unreadable:,} missing or not readable."
+            if bad
+            else f"Check for damage on {history.names(root)}: {history.count(report.verified)} "
+            "read, all fine."
+        )
+        if token.is_cancelled():
+            text += " Stopped before the end."
+        history.note(text, root, problem=bad > 0)
     progress.on_done(
         OperationResult(
             processed=report.verified,

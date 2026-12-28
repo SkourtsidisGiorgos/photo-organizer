@@ -30,7 +30,7 @@ from typing import Literal, Protocol
 
 from PIL import Image
 
-from photorganizer.core import trash
+from photorganizer.core import history, trash
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.index import CancellableToken, _null_token, digest_lookup
 from photorganizer.core.scan import scan
@@ -528,6 +528,7 @@ class Dedupe:
                     result.failed += 1
                     result.failed_files.append(dup.path)
             result.operation_id = manifest.operation_id
+            _note(result, self.directory)
             log_and_report(
                 logger,
                 reporter,
@@ -541,6 +542,12 @@ class Dedupe:
 
 
 # --- Interactive review execution ---------------------------------------------------
+
+
+def _note(result: OperationResult, root: Path) -> None:
+    if result.processed:
+        text = f"{history.count(result.processed, 'duplicate')} deleted (moved to the trash)."
+        history.note(text, root)
 
 
 def _is_still_there(member: MemberInfo) -> bool:
@@ -629,6 +636,7 @@ def apply_review(
                 result.failed += 1
                 result.failed_files.append(member.path)
         result.operation_id = manifest.operation_id
+        _note(result, root)
         log_and_report(
             logger,
             reporter,

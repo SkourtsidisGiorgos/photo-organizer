@@ -28,6 +28,7 @@ import imageio
 import rawpy
 from PIL import Image
 
+from photorganizer.core import history
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.index import CancellableToken, _null_token
 from photorganizer.core.scan import is_apple_double, walk_files
@@ -196,6 +197,9 @@ def convert_raw_to_jpg(
     result.operation_id = replaced.operation_id
 
     result.duration_seconds = time.time() - start
+    if result.processed:
+        text = f"{history.count(result.processed, 'RAW photo')} converted to JPG in {dest}."
+        history.note(text, dest)
     reporter.on_done(result)
     return result
 

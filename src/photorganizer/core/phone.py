@@ -22,7 +22,6 @@ once more instead.
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 import queue
@@ -32,14 +31,14 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Final, Protocol, TypeVar
 from urllib.parse import quote, unquote, urlsplit
 
-from photorganizer.core import templates
+from photorganizer.core import history, records, templates
 from photorganizer.core.importer import execute_import, plan_import
-from photorganizer.core.index import CancellableToken, _null_token
+from photorganizer.core.index import CancellableToken, IndexDB, _null_token
 from photorganizer.core.scan import STATE_DIR
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
 from photorganizer.models import MediaKind
@@ -412,53 +411,93 @@ def remember_imported(
     The next import leaves them out, and :mod:`photorganizer.core.phone_space` can tell which
     backup belongs to which file on the phone.
     """
-    if not files:
-        return
-    path = _history_path(library, phone)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
-        for file, checksum in files:
-            record = {
-                "path": file.path,
-                "size": file.size,
-                "modified": file.modified,
-                "checksum": checksum.hex() if checksum is not None else None,
-                "storage": file.storage,
-            }
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
+    records.append(
+        _history_path(library, phone),
+        (
+            _to_line(
+                file.path,
+                ImportRecord(
+                    file.size,
+                    file.modified,
+                    checksum.hex() if checksum is not None else None,
+                    file.storage,
+                ),
+            )
+            for file, checksum in files
+        ),
+    )
+
+
+def _to_line(path: str, record: ImportRecord) -> dict[str, object]:
+    return {"path": path, **asdict(record)}
 
 
 def read_history(library: Path, phone: Phone) -> dict[str, ImportRecord]:
     """Everything ``library`` ever got from ``phone``: ``{path on the phone: record}``."""
-    try:
-        return _read_records(_history_path(library, phone))
-    except FileNotFoundError:
-        return {}
+    return _read_records(_history_path(library, phone))
 
 
-def _read_records(history: Path) -> dict[str, ImportRecord]:
+def _read_records(file: Path) -> dict[str, ImportRecord]:
     known: dict[str, ImportRecord] = {}
-    for line in history.read_text(encoding="utf-8", errors="replace").splitlines():
-        # A line cut off by a crash only means that this file is copied once more.
-        with contextlib.suppress(ValueError, KeyError, TypeError):
-            record = json.loads(line)
+    # A line cut off by a crash only means that this file is copied once more.
+    for record in records.read(file):
+        checksum, storage = record.get("checksum"), record.get("storage")
+        with contextlib.suppress(ValueError, KeyError):
             known[str(record["path"])] = ImportRecord(
-                int(record["size"]),
-                int(record["modified"]),
-                record.get("checksum"),
-                record.get("storage"),
+                int(str(record["size"])),
+                int(str(record["modified"])),
+                str(checksum) if checksum is not None else None,
+                str(storage) if storage is not None else None,
             )
     return known
+
+
+def copy_missing_records(source: Path, dest: Path) -> int:
+    """Tell the library at ``dest`` what the one at ``source`` got from phones.
+
+    Either drive can then take over if the other one fails. A file that ``source`` has and ``dest``
+    lacks is left out: its record would keep it from being imported there. One that neither has
+    was deleted, and its record keeps it from coming back. The oldest records don't say which file
+    they are about, so they wait until ``dest`` has everything. Goes by the indexes, which must be
+    up to date. Returns the number of new records. Raises ``OSError``.
+    """
+    added = 0
+    only_in_source: set[str] | None = None
+    for file in sorted((source / STATE_DIR / "phones").glob("*.jsonl")):
+        target = dest / STATE_DIR / "phones" / file.name
+        known = _read_records(target)
+        missing = {
+            path: record
+            for path, record in _read_records(file).items()
+            if (old := known.get(path)) is None
+            or (old.modified, old.checksum is not None)
+            < (record.modified, record.checksum is not None)
+        }
+        if not missing:
+            continue
+        if only_in_source is None:
+            only_in_source = _checksums(source) - _checksums(dest)
+        lines = [
+            _to_line(path, record)
+            for path, record in missing.items()
+            if (record.checksum not in only_in_source if record.checksum else not only_in_source)
+        ]
+        records.append(target, lines)
+        added += len(lines)
+    return added
+
+
+def _checksums(root: Path) -> set[str]:
+    with IndexDB(root) as db:
+        return {entry.digest.hex() for entry in db.get_all_entries()}
 
 
 def imported_groups(library: Path) -> set[str]:
     """The keys of the groups that ``library`` ever got files of, from any phone."""
     found = set()
-    for history in (library / STATE_DIR / "phones").glob("*.jsonl"):
+    for file in (library / STATE_DIR / "phones").glob("*.jsonl"):
         with contextlib.suppress(OSError):
-            for path in _read_records(history):
+            for path in _read_records(file):
                 if (group := _group_of(path)) is not None:
                     found.add(group.key)
     return found
@@ -809,6 +848,14 @@ def import_from_phone(
         f"{result.imported} imported, {result.already_in_library} already in the library, "
         f"{len(result.failed)} failed." + (f" {result.stopped}" if result.stopped else ""),
     )
+    if result.imported or result.failed:
+        text = f"{history.count(result.imported)} copied from {scan.phone.name}."
+        if result.failed:
+            text += f" {history.count(len(result.failed))} failed."
+        if result.cancelled or result.stopped:
+            text += " Stopped before the end."
+        problem = bool(result.failed or result.stopped)
+        history.note(text, scan.library, problem=problem)
     return result
 
 
@@ -861,7 +908,7 @@ def _import_batch(
     )
     if not plan.complete:
         return
-    outcome = execute_import(plan, is_cancelled=token)
+    outcome = execute_import(plan, is_cancelled=token, in_history=False)
     errors = {f.source: f.error for f in outcome.failed_files}
     errors.update(dict.fromkeys(plan.scan_failures, "Could not be read"))
     by_path = {f.location: f for f in batch.copied}

@@ -8,6 +8,8 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
 
 ### Fixed
 
+- **Import from phone**: both drives now know what was imported, not only the one the files went to first. If
+  that one had failed, photos you deleted on purpose would have come back from the phone.
 - **Sync** no longer copies back files you cleaned from one drive, copies files again because they are
   in another folder, or reports drives as identical when some files could not be read. Files that
   changed after the compare are left alone, and replaced versions go to the trash.
@@ -55,6 +57,7 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
   them. A drive that is connected but doesn't open is pointed out, and can be repaired after a question.
 - **Drive health** remembers the number of damaged spots of each drive. It warns when the number grows, not
   for a few old ones.
+- **History**, and `history`: what was done with the photos and when, saved on both drives.
 - **An icon in the applications menu**: `packaging/install-linux.sh` installs the app for the current user.
   `menu-icon` and a button in Settings add only the icon.
 - **Import from phone** in the Import screen, and `import-phone`: copies new photos and videos straight

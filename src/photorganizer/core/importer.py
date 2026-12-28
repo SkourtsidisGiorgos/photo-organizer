@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
-from photorganizer.core import index, templates
+from photorganizer.core import history, index, templates
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.fileops import (
     DestinationExistsError,
@@ -529,6 +529,7 @@ def execute_import(
     *,
     progress: ProgressReporter = NULL_REPORTER,
     is_cancelled: CancellableToken | None = None,
+    in_history: bool = True,
 ) -> ImportResult:
     """Copy every ``"new"`` item in ``import_plan`` into the library.
 
@@ -538,7 +539,8 @@ def execute_import(
     re-running plan + execute finishes the remainder. Files replaced under
     :attr:`DuplicatePolicy.REPLACE` go to the library's trash. Raises
     :class:`~photorganizer.core.fileops.InsufficientSpaceError` before copying anything if the
-    new files don't fit.
+    new files don't fit. ``in_history=False`` is for a part of a longer job that writes its own
+    line to the library's history.
     """
     token = is_cancelled if is_cancelled is not None else index._null_token
     result = ImportResult()
@@ -626,6 +628,13 @@ def execute_import(
         f"already present, {result.skipped_source_duplicate} source duplicate(s), "
         f"{result.failed} failed. Source not modified.",
     )
+    if in_history and (result.imported or result.failed):
+        text = f"{history.count(result.imported)} imported from {import_plan.source}."
+        if result.failed:
+            text += f" {history.count(result.failed)} failed."
+        if result.cancelled:
+            text += " Stopped before the end."
+        history.note(text, import_plan.library, problem=result.failed > 0)
     progress.on_done(
         OperationResult(
             processed=result.imported,

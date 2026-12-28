@@ -60,6 +60,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, Literal, Protocol
 
+import humanize
+
+from photorganizer.core import history, records
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
 
 logger = logging.getLogger(__name__)
@@ -249,6 +252,8 @@ class PurgeReport:
     """Outcome of :func:`purge`."""
 
     purged_operations: int = 0
+    #: Files that were still in the trash, and their size. Not those that were put back before.
+    purged_files: int = 0
     freed_bytes: int = 0
     failed: list[str] = field(default_factory=list)
 
@@ -417,39 +422,12 @@ def _write_manifest(manifest: TrashManifest) -> None:
     (manifest.operation_dir / _JOURNAL_NAME).unlink(missing_ok=True)
 
 
-def _append_line(path: Path, record: dict[str, object]) -> None:
-    """Append one JSON line durably (used for records that must survive a crash)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-
-
-def _read_lines(path: Path) -> list[dict[str, object]]:
-    """Read a JSON-lines file, tolerating a torn last line from a crash."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return []
-    records: list[dict[str, object]] = []
-    for line in text.splitlines():
-        try:
-            record = json.loads(line)
-        except ValueError:
-            logger.warning("Ignoring unreadable line in %s", path)
-            continue
-        if isinstance(record, dict):
-            records.append(record)
-    return records
-
-
 def _read_manifest(root: Path, operation_dir: Path) -> TrashManifest:
     """The manifest as recorded on disk, including entries still in the session journal."""
     data = json.loads((operation_dir / _MANIFEST_NAME).read_text(encoding="utf-8"))
     data["operation_id"] = operation_dir.name  # purge deletes the folder this names
     manifest = TrashManifest.from_json(root, data)
-    for record in _read_lines(operation_dir / _JOURNAL_NAME):
+    for record in records.read(operation_dir / _JOURNAL_NAME):
         manifest.files.append(TrashedFile.from_json(record, root, operation_dir))
     return manifest
 
@@ -644,9 +622,9 @@ class TrashSession:
             size=path.stat().st_size,
             checksum=checksum,
         )
-        _append_line(
+        records.append(
             self.manifest.operation_dir / _JOURNAL_NAME,
-            entry.to_json(self._root, self.manifest.operation_dir),
+            [entry.to_json(self._root, self.manifest.operation_dir)],
         )
         self.manifest.files.append(entry)
         _send_entry(self.manifest, entry, self._backend)
@@ -717,6 +695,14 @@ def undo(
                 _restore_entry(entry, backend, report, reporter)
     finally:
         _write_manifest(manifest)
+        if report.restored or report.failed:
+            failed = f" {history.count(report.failed)} failed." if report.failed else ""
+            history.note(
+                f"{history.count(report.restored)} put back from the trash of "
+                f"{history.names(root)}.{failed}",
+                root,
+                problem=bool(report.failed),
+            )
     return report
 
 
@@ -771,8 +757,9 @@ def purge(
             continue
         op_dir = root / _PHOTORGANIZER_DIR / _TRASH_DIR / summary.operation_id
         try:
+            manifest = _load_manifest(root, summary.operation_id)
+            gone = [e.size for e in manifest.files if e.status == "trashed"]
             if _is_deliberate_deletion(summary.kind):
-                manifest = _load_manifest(root, summary.operation_id)
                 _add_missing_checksums(manifest)
                 _remember_deletions(root, manifest)
             shutil.rmtree(op_dir)
@@ -786,13 +773,20 @@ def purge(
             )
             continue
         report.purged_operations += 1
-        report.freed_bytes += summary.total_bytes
+        report.purged_files += len(gone)
+        report.freed_bytes += sum(gone)
         log_and_report(
             logger,
             reporter,
             logging.INFO,
-            f"Purged trash operation {summary.operation_id} ({summary.file_count} file(s), "
-            f"{summary.total_bytes} bytes)",
+            f"Purged trash operation {summary.operation_id} ({len(gone)} file(s), "
+            f"{sum(gone)} bytes)",
+        )
+    if report.purged_files:
+        history.note(
+            f"{history.count(report.purged_files)} deleted for good from the trash of "
+            f"{history.names(root)}, {humanize.naturalsize(report.freed_bytes)} freed.",
+            root,
         )
     return report
 
@@ -837,16 +831,18 @@ def _index_checksum(path: Path) -> str:
 
 
 def _remember_deletions(root: Path, manifest: TrashManifest) -> None:
-    for entry in manifest.files:
-        if entry.status == "trashed" and entry.checksum is not None:
-            _append_line(
-                root / _PHOTORGANIZER_DIR / _DELETED_LOG,
-                {
-                    "path": _portable(entry.original_path, root),
-                    "checksum": entry.checksum,
-                    "deleted_at": manifest.created_at.isoformat(),
-                },
-            )
+    records.append(
+        root / _PHOTORGANIZER_DIR / _DELETED_LOG,
+        (
+            {
+                "path": _portable(entry.original_path, root),
+                "checksum": entry.checksum,
+                "deleted_at": manifest.created_at.isoformat(),
+            }
+            for entry in manifest.files
+            if entry.status == "trashed" and entry.checksum is not None
+        ),
+    )
 
 
 def forget_deletions(root: Path, files: Iterable[tuple[str, str]]) -> None:
@@ -855,11 +851,10 @@ def forget_deletions(root: Path, files: Iterable[tuple[str, str]]) -> None:
     From now on :func:`deleted_files` leaves them out, unless they are deleted once more.
     """
     now = datetime.now(UTC).isoformat()
-    for path, checksum in files:
-        _append_line(
-            root / _PHOTORGANIZER_DIR / _DELETED_LOG,
-            {"path": path, "checksum": checksum, "returned_at": now},
-        )
+    records.append(
+        root / _PHOTORGANIZER_DIR / _DELETED_LOG,
+        ({"path": path, "checksum": checksum, "returned_at": now} for path, checksum in files),
+    )
 
 
 def deleted_files(root: Path) -> set[tuple[str, str]]:
@@ -876,7 +871,7 @@ def deleted_files(root: Path) -> set[tuple[str, str]]:
     def note(times: dict[tuple[str, str], datetime], key: tuple[str, str], when: datetime) -> None:
         times[key] = max(when, times.get(key, when))
 
-    for record in _read_lines(root / _PHOTORGANIZER_DIR / _DELETED_LOG):
+    for record in records.read(root / _PHOTORGANIZER_DIR / _DELETED_LOG):
         key = (str(record.get("path")), str(record.get("checksum")))
         if "returned_at" in record:
             note(returned, key, _parse_time(record["returned_at"]))

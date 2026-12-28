@@ -24,7 +24,7 @@ from pathlib import Path
 import cv2
 from PIL import Image
 
-from photorganizer.core import trash
+from photorganizer.core import history, trash
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.index import CancellableToken, _null_token, digest_lookup
 from photorganizer.core.scan import is_apple_double, walk_files
@@ -123,6 +123,8 @@ def _apply_deletions(
                 result.failed_files.append(path)
             reporter.on_file(path, size)
         result.operation_id = manifest.operation_id
+        if result.processed:
+            history.note(f"{result.processed:,} {noun} deleted (moved to the trash).", root)
         log_and_report(
             logger,
             reporter,
