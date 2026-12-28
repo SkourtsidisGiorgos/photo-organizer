@@ -25,6 +25,7 @@ QStackedWidget`, not a separate top-level window, so it fills the Gallery view's
 from __future__ import annotations
 
 import calendar
+import functools
 import logging
 from collections.abc import Callable
 from pathlib import Path
@@ -69,8 +70,8 @@ from PySide6.QtWidgets import (
 from photorganizer.core import gallery as gallery_core
 from photorganizer.core import remove, thumbnails
 from photorganizer.core.gallery import GalleryEntry, GalleryNode, GalleryTree
-from photorganizer.gui.views.settings import SettingsKey, SettingsStore
-from photorganizer.gui.widgets import make_header, mark_variant, picture_icon
+from photorganizer.gui.views.settings import SettingsKey, SettingsStore, follow_library
+from photorganizer.gui.widgets import date_note, make_header, mark_variant, picture_icon
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import MediaKind, OperationResult
 
@@ -151,8 +152,8 @@ def _tooltip_text(grid_entry: _GridEntry) -> str:
     entry = grid_entry.entry
     lines = [entry.path.name]
     if entry.taken is not None:
-        low = " (low confidence)" if entry.date_source in ("filesystem", "now") else ""
-        lines.append(f"Taken: {entry.taken.strftime('%Y-%m-%d %H:%M:%S')}{low}")
+        taken = entry.taken.strftime("%Y-%m-%d %H:%M:%S")
+        lines.append(f"Taken: {taken}{date_note(entry.date_source)}")
     lines.append(f"Size: {humanize.naturalsize(entry.size)}")
     if not grid_entry.dims_loaded:
         grid_entry.dims = _dimensions(entry.path)
@@ -421,7 +422,10 @@ class GalleryView:
         )
 
         root_row = QHBoxLayout()
-        self.root_edit = QLineEdit(store.get_str(SettingsKey.LAST_GALLERY_ROOT))
+        self.root_edit = QLineEdit()
+        find = functools.partial(store.library, SettingsKey.LAST_GALLERY_ROOT)
+        follow_library(shell, "Gallery", self.root_edit, find)
+        shell.when_shown("Gallery", self._load_if_new)
         self.root_edit.setPlaceholderText("Library folder to browse")
         browse_btn = QPushButton("Browse…")
         browse_btn.clicked.connect(self._on_browse)
@@ -506,7 +510,7 @@ class GalleryView:
             scrollbar.valueChanged.connect(self._schedule_thumbnail_load)
         right_layout.addWidget(self.list_view, 1)
 
-        self.status_label = QLabel("Load a library folder to begin.")
+        self.status_label = QLabel("Choose the folder with your photos, then press Load.")
         self.status_label.setWordWrap(True)
         right_layout.addWidget(self.status_label)
 
@@ -620,6 +624,12 @@ class GalleryView:
         )
         if chosen:
             self.root_edit.setText(chosen)
+            self._on_load()
+
+    def _load_if_new(self) -> None:
+        """Open the library by itself when the user comes to this page, but only once."""
+        folder = self.root_edit.text().strip()
+        if self._tree is None and self._tree_worker is None and folder and Path(folder).is_dir():
             self._on_load()
 
     def _on_load(self) -> None:
@@ -1175,7 +1185,7 @@ class GalleryView:
         self.preview_player_btn.setVisible(is_video)
         self.preview_open_btn.setVisible(not is_video)
 
-        low = " (low confidence)" if entry.date_source in ("filesystem", "now") else ""
+        low = date_note(entry.date_source)
         taken_text = entry.taken.strftime("%Y-%m-%d %H:%M:%S") + low if entry.taken else "unknown"
         camera = _camera_model(entry.path) if not is_video else None
         dims = _dimensions(entry.path)

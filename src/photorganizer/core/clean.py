@@ -24,7 +24,7 @@ from pathlib import Path
 import cv2
 from PIL import Image
 
-from photorganizer.core import history, trash
+from photorganizer.core import history, remove, trash
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.index import CancellableToken, _null_token, digest_lookup
 from photorganizer.core.scan import is_apple_double, walk_files
@@ -324,6 +324,36 @@ def find_dng_jpg_pairs(
     return pairs
 
 
+def _with_raw(pairs: Sequence[PairCandidate], reporter: ProgressReporter) -> list[PairCandidate]:
+    """The pairs whose RAW is still there. The JPG of any other one is the only copy left."""
+    there = [p for p in pairs if _safe_size(p.raw) > 0]
+    if len(there) < len(pairs):
+        log_and_report(
+            logger,
+            reporter,
+            logging.WARNING,
+            f"Keeping {len(pairs) - len(there)} JPG(s): the RAW is no longer there",
+        )
+    return there
+
+
+def delete_pairs(
+    root: Path,
+    pairs: Sequence[PairCandidate],
+    *,
+    other_root: Path | None = None,
+    reporter: ProgressReporter = NULL_REPORTER,
+) -> remove.RemoveReport:
+    """Delete the JPGs of ``pairs``, on both drives if ``other_root`` is the other one.
+
+    On neither drive does a JPG go whose RAW isn't there.
+    """
+    raws = {p.jpg: [p.raw] for p in _with_raw(pairs, reporter)}
+    return remove.delete_selected(
+        root, list(raws), other_root=other_root, kept=raws, reporter=reporter
+    )
+
+
 def clean_dng_jpg_pairs(
     directory: Path,
     *,
@@ -335,17 +365,8 @@ def clean_dng_jpg_pairs(
 
     A reviewed JPG whose RAW is gone by now is the only copy left, so it stays.
     """
-    if candidates is None:
-        pairs = find_dng_jpg_pairs(directory)
-    else:
-        pairs = [p for p in candidates if _safe_size(p.raw) > 0]
-        if len(pairs) < len(candidates):
-            log_and_report(
-                logger,
-                reporter,
-                logging.WARNING,
-                f"Keeping {len(candidates) - len(pairs)} JPG(s): the RAW is no longer there",
-            )
+    found = find_dng_jpg_pairs(directory) if candidates is None else candidates
+    pairs = _with_raw(found, reporter)
     return _apply_deletions(
         directory,
         "clean-pairs",

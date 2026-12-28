@@ -114,9 +114,9 @@ def test_scan_renders_group_list_and_thumbnails(qtbot, tmp_path: Path) -> None:
 
     assert section.group_list.count() == 1
     summary = section.group_list.item(0).text()
-    assert "Group 1 of 1" in summary
+    assert "1 of 1: 2 copies" in summary
     assert "2 copies" in summary
-    assert "1 will be deleted" in summary
+    assert "Delete 1, saves" in summary
 
     assert section.table.rowCount() == 2
     names = {section.table.item(r, _COL_NAME).text() for r in range(2)}
@@ -180,7 +180,7 @@ def test_unchecking_every_member_means_keep_all(qtbot, tmp_path: Path) -> None:
 
     assert section._selections[0].kept == set()
     assert section._totals() == (0, 0)
-    assert "keep all" in section.group_list.item(0).text()
+    assert "Keep all" in section.group_list.item(0).text()
 
 
 def test_checkbox_toggle_allows_keeping_more_than_one(qtbot, tmp_path: Path) -> None:

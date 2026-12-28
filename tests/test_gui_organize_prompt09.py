@@ -80,8 +80,8 @@ def test_low_confidence_row_flagged_and_filterable(qtbot, tmp_path: Path) -> Non
     texts = {
         view.table.item(r, 0).text(): view.table.item(r, date_source_col).text() for r in range(2)
     }
-    assert "low confidence" in texts["no_exif.jpg"]
-    assert "low confidence" not in texts["dated.jpg"]
+    assert "uncertain" in texts["no_exif.jpg"]
+    assert "uncertain" not in texts["dated.jpg"]
 
     view.low_confidence_only_check.setChecked(True)
     QApplication.processEvents()

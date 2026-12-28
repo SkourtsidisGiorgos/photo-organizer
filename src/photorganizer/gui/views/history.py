@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from photorganizer.core import care, history
 from photorganizer.core.history import Event
 from photorganizer.gui.views.settings import SettingsKey, SettingsStore
-from photorganizer.gui.widgets import make_header, polish_table
+from photorganizer.gui.widgets import fit_columns, make_header, polish_table, say_when_empty
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import OperationResult
 
@@ -59,10 +59,9 @@ class HistoryView:
         self.table = QTableWidget(0, 2)
         self.table.setHorizontalHeaderLabels(["When", "What happened"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         polish_table(self.table)
+        fit_columns(self.table, 1)
+        self.empty_label = say_when_empty(self.table, "")
         self.table.setWordWrap(True)
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         root.addWidget(self.table, 1)
@@ -75,11 +74,7 @@ class HistoryView:
         row.addWidget(self.status_label, 1)
         row.addWidget(self.refresh_btn)
         root.addLayout(row)
-        shell.stack.currentChanged.connect(self._on_page_changed)
-
-    def _on_page_changed(self, _index: int) -> None:
-        if self._shell.stack.currentWidget() is self.widget:
-            self.refresh()
+        shell.when_shown("History", self.refresh)
 
     def refresh(self) -> None:
         """Read the history of the connected drives in the background, then show it."""
@@ -123,9 +118,5 @@ class HistoryView:
             self.table.setItem(row, 0, QTableWidgetItem(when))
             text = f"⚠ {event.text}" if event.problem else event.text
             self.table.setItem(row, 1, QTableWidgetItem(text))
-        if not roots:
-            self.status_label.setText(NOT_CONNECTED)
-        elif not events:
-            self.status_label.setText(NOTHING_YET)
-        else:
-            self.status_label.setText(f"Read from {history.names(*roots)}.")
+        self.empty_label.setText(NOTHING_YET if roots else NOT_CONNECTED)
+        self.status_label.setText(f"Read from {history.names(*roots)}." if roots else "")

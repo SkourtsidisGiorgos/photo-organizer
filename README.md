@@ -231,6 +231,13 @@ Space in the full-size view) and delete them from both drives at once. They go t
 and **Undo** brings them back. On the other drive, only a file in the same folder with the same content
 is deleted. If that drive isn't connected, the next Sync lists the files under "Deleted".
 
+**Clean** works the same way. **Similar photos**, **Blurry**, **Small images** and **JPG + RAW** show the
+photos they found. Ticked photos stay: click the ones that can go, then press Delete. A double click opens a
+photo in full size. With "Also delete from", the files go from both drives, and a file stays on the other
+drive if the copy you keep isn't there.
+
+Warnings appear in a bar at the bottom of the window. **Show log** has the details.
+
 Videos show a picture if [ffmpeg](https://ffmpeg.org/) is installed. The computer doesn't go to sleep by
 itself while the app is working. Closing a laptop's lid still pauses the job until you open it again.
 

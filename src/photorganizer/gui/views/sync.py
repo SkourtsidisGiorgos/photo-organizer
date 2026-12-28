@@ -23,6 +23,7 @@ renders the same identical/diff state, which is exactly what "did the sync actua
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections.abc import Callable, Sequence
 from datetime import datetime
@@ -47,7 +48,7 @@ from photorganizer.core.sync import (
     execute,
     plan,
 )
-from photorganizer.gui.views.settings import SettingsKey, SettingsStore
+from photorganizer.gui.views.settings import SettingsKey, SettingsStore, follow_library
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import OperationResult
 
@@ -58,8 +59,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_MISSING_A_COLUMNS = ("Path", "Size (B)", "Modified")
-_MISSING_B_COLUMNS = ("Path", "Size (A)", "Modified")
+_MISSING_A_COLUMNS = ("Path", "Size", "Modified")
+_MISSING_B_COLUMNS = ("Path", "Size", "Modified")
 _MISMATCH_COLUMNS = ("Path", "Size A", "Size B", "Resolution")
 _CORRUPTION_COLUMNS = ("Path", "Status", "Size (healthy side)", "Resolution")
 _MOVED_COLUMNS = ("Path on A", "Path on B", "Size")
@@ -75,8 +76,8 @@ _RESOLUTION_CHOICES: tuple[tuple[str, Resolution | None], ...] = (
 )
 
 _MODE_CHOICES: tuple[tuple[str, SyncMode], ...] = (
-    ("Additive (copy only, both directions)", "additive"),
-    ("Mirror (B becomes an exact copy of A)", "mirror"),
+    ("Copy what is missing, both ways", "additive"),
+    ("Make B an exact copy of A", "mirror"),
 )
 
 
@@ -130,7 +131,6 @@ class SyncView:
             QComboBox,
             QGroupBox,
             QHBoxLayout,
-            QHeaderView,
             QLabel,
             QLineEdit,
             QPushButton,
@@ -154,7 +154,13 @@ class SyncView:
         #: Replaceable confirm hook: returns True to run a plan that looks like a mistake.
         self.confirm_risks: Callable[[list[str]], bool] = self._confirm_risks_dialog
 
-        from photorganizer.gui.widgets import make_header, mark_variant, polish_table
+        from photorganizer.gui.widgets import (
+            fit_columns,
+            make_header,
+            mark_variant,
+            polish_table,
+            say_when_empty,
+        )
 
         self.widget = QWidget()
         root = QVBoxLayout(self.widget)
@@ -164,27 +170,32 @@ class SyncView:
         root.addWidget(
             make_header(
                 "Sync",
-                "Compare two library roots (e.g. the primary drive and a backup) and "
-                "reconcile them. Compare never writes; nothing is copied, overwritten, or "
-                "quarantined until you press Sync.",
+                "Shows how the two drives differ, and lets you decide about each difference. "
+                "Nothing is copied, replaced or deleted until you press Sync. For the usual "
+                "routine, the Backup page is enough.",
             )
         )
 
         # --- Folder pickers ----------------------------------------------------------------
-        paths_box = QGroupBox("Library roots")
+        paths_box = QGroupBox("Drives")
         paths_layout = QVBoxLayout(paths_box)
 
         self.a_edit = QLineEdit(store.get_str(SettingsKey.LAST_SYNC_ROOT_A))
-        self.a_edit.setPlaceholderText("Root A (e.g. primary drive)")
+        self.a_edit.setPlaceholderText("The folder with your photos on the first drive")
         a_browse = self._a_browse = QPushButton("Browse…")
         a_browse.clicked.connect(lambda: self._browse(self.a_edit))
-        paths_layout.addLayout(self._labeled_row("A:", self.a_edit, a_browse))
+        paths_layout.addLayout(self._labeled_row("Drive A:", self.a_edit, a_browse))
 
         self.b_edit = QLineEdit(store.get_str(SettingsKey.LAST_SYNC_ROOT_B))
-        self.b_edit.setPlaceholderText("Root B (e.g. backup drive)")
+        self.b_edit.setPlaceholderText("The folder with your photos on the second drive")
         b_browse = self._b_browse = QPushButton("Browse…")
         b_browse.clicked.connect(lambda: self._browse(self.b_edit))
-        paths_layout.addLayout(self._labeled_row("B:", self.b_edit, b_browse))
+        paths_layout.addLayout(self._labeled_row("Drive B:", self.b_edit, b_browse))
+        for edit, key in (
+            (self.a_edit, SettingsKey.LAST_SYNC_ROOT_A),
+            (self.b_edit, SettingsKey.LAST_SYNC_ROOT_B),
+        ):
+            follow_library(shell, "Sync", edit, functools.partial(store.get_str, key))
 
         root.addWidget(paths_box)
 
@@ -202,14 +213,14 @@ class SyncView:
         self.mode_combo.setCurrentIndex(index if index >= 0 else 0)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
 
-        self.allow_delete_check = QCheckBox("Allow delete (quarantine B-only files)")
+        self.allow_delete_check = QCheckBox("Also delete what only B has")
         self.allow_delete_check.setToolTip(
-            "Mirror mode only. Files are moved to B's trash, never hard-deleted."
+            "Only when B becomes an exact copy of A. The files go to B's trash."
         )
         self.allow_delete_check.setEnabled(self._current_mode() == "mirror")
         self.allow_delete_check.stateChanged.connect(lambda _v: self._recompute_plan_preview())
 
-        self.deep_verify_check = QCheckBox("Re-read every file (slow, finds silent damage)")
+        self.deep_verify_check = QCheckBox("Read every file (takes hours, finds damage)")
         self.deep_verify_check.setToolTip(
             "Off: files whose size and date haven't changed since the last compare are trusted. "
             "On: every file on both drives is read again. Use the next time you press Compare."
@@ -245,14 +256,16 @@ class SyncView:
         actions = QHBoxLayout()
         self.compare_btn = QPushButton("Compare")
         mark_variant(self.compare_btn, "primary")
-        self.compare_btn.setToolTip("Diff the two roots by content — never writes")
+        self.compare_btn.setToolTip("Find the differences. Changes no photos.")
         self.compare_btn.clicked.connect(self._on_compare)
         self.sync_btn = QPushButton("Sync")
-        self.sync_btn.setToolTip("Apply the plan (disabled while any file needs a decision)")
+        self.sync_btn.setToolTip("Do it. Not possible while a file needs your decision.")
         self.sync_btn.setEnabled(False)
         self.sync_btn.clicked.connect(self._on_sync)
-        self.verify_btn = QPushButton("Verify identical")
-        self.verify_btn.setToolTip("Re-compare and confirm the two roots now match")
+        self.verify_btn = QPushButton("Check again")
+        self.verify_btn.setToolTip(
+            "Compare again, to be sure that both drives have the same files now"
+        )
         self.verify_btn.setEnabled(False)
         self.verify_btn.clicked.connect(self._on_compare)
         self.cancel_btn = QPushButton("Cancel")
@@ -284,13 +297,13 @@ class SyncView:
         self.tabs = QTabWidget()
 
         self.missing_a_table = self._build_table(_MISSING_A_COLUMNS)
-        self.tabs.addTab(self.missing_a_table, "Missing in A")
+        self.tabs.addTab(self.missing_a_table, "Only on B")
         self.missing_b_table = self._build_table(_MISSING_B_COLUMNS)
-        self.tabs.addTab(self.missing_b_table, "Missing in B")
+        self.tabs.addTab(self.missing_b_table, "Only on A")
         self.mismatch_table = self._build_table(_MISMATCH_COLUMNS)
-        self.tabs.addTab(self.mismatch_table, "Mismatches")
+        self.tabs.addTab(self.mismatch_table, "Different")
         self.corruption_table = self._build_table(_CORRUPTION_COLUMNS)
-        self.tabs.addTab(self.corruption_table, "Corruption")
+        self.tabs.addTab(self.corruption_table, "Damaged")
         self.moved_table = self._build_table(_MOVED_COLUMNS)
         self.tabs.addTab(self.moved_table, "Moved")
         self.deleted_table = self._build_table(_DELETED_COLUMNS)
@@ -312,9 +325,11 @@ class SyncView:
         for table in self._tables:
             table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
             table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-            table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
             polish_table(table)
+            fit_columns(table, *((0, 1) if table is self.moved_table else (0,)))
+            say_when_empty(table, "Nothing here.")
 
+        self.tabs.setMinimumHeight(220)
         root.addWidget(self.tabs, 1)
 
         # --- Summary bar -------------------------------------------------------------------
@@ -473,6 +488,9 @@ class SyncView:
         self.identical_banner.setVisible(False)
         if diff.is_identical:
             self._show_identical(diff)
+        filled = [i for i, table in enumerate(self._tables) if table.rowCount()]
+        if filled and self.tabs.currentIndex() not in filled:
+            self.tabs.setCurrentIndex(filled[0])
         self._recompute_plan_preview()
 
     def _fill_tables(self, diff: LibraryDiff | None) -> None:

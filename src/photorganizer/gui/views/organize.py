@@ -35,6 +35,7 @@ from PySide6.QtCore import QObject, Signal
 from photorganizer.core import templates
 from photorganizer.core.organizer import Organizer
 from photorganizer.gui.views.settings import SettingsKey, SettingsStore
+from photorganizer.gui.widgets import describe_source, is_uncertain
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import DuplicatePolicy, OperationResult, PlannedMove
 
@@ -52,9 +53,6 @@ class _ViewSignals(QObject):
     #: Emitted on the UI thread whenever a Preview/Organize job has fully settled.
     job_finished = Signal()
 
-
-#: ``DateSource`` values whose destination is a guess, not a read capture date.
-_LOW_CONFIDENCE_SOURCES = ("filesystem", "now")
 
 _PREVIEW_COLUMNS = (
     "Source",
@@ -97,7 +95,13 @@ class OrganizeView:
         self._total_files = 0
         self.signals = _ViewSignals()
 
-        from photorganizer.gui.widgets import make_header, mark_variant, polish_table
+        from photorganizer.gui.widgets import (
+            fit_columns,
+            make_header,
+            mark_variant,
+            polish_table,
+            say_when_empty,
+        )
 
         self.widget = QWidget()
         root = QVBoxLayout(self.widget)
@@ -134,10 +138,10 @@ class OrganizeView:
         options_box = QGroupBox("Options")
         options_layout = QHBoxLayout(options_box)
 
-        self.move_check = QCheckBox("Move files (instead of copy)")
+        self.move_check = QCheckBox("Move files instead of copying them")
         self.move_check.setToolTip("Remove originals from the source after organizing")
-        self.dry_run_check = QCheckBox("Dry run (no writes)")
-        self.dry_run_check.setToolTip("Simulate the run and report what would happen")
+        self.dry_run_check = QCheckBox("Only try it (changes nothing)")
+        self.dry_run_check.setToolTip("Goes through all the steps and reports what would happen")
         self.dry_run_check.setChecked(True)
 
         self.duplicate_combo = QComboBox()
@@ -159,7 +163,9 @@ class OrganizeView:
         self.preview_btn.clicked.connect(self._on_preview)
         self.organize_btn = QPushButton("Organize")
         mark_variant(self.organize_btn, "primary")
-        self.organize_btn.setToolTip("Run the plan (respects the Dry run checkbox)")
+        self.organize_btn.setToolTip("Untick “Only try it” to really copy or move the files")
+        self.dry_run_check.toggled.connect(self._name_the_button)
+        self._name_the_button()
         self.organize_btn.clicked.connect(self._on_organize)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setEnabled(False)
@@ -175,10 +181,10 @@ class OrganizeView:
         self._last_dest_dir: Path | None = None
 
         filter_row = QHBoxLayout()
-        self.low_confidence_only_check = QCheckBox("Show low-confidence rows only")
+        self.low_confidence_only_check = QCheckBox("Show only files with an uncertain date")
         self.low_confidence_only_check.setToolTip(
-            "Filter the table to files dated from filesystem time (or now()) — review these "
-            "before organizing."
+            "These carry no date of their own, so the date of the file is used. Look at them "
+            "before you organize."
         )
         self.low_confidence_only_check.toggled.connect(self._apply_row_filter)
         filter_row.addWidget(self.low_confidence_only_check)
@@ -189,9 +195,10 @@ class OrganizeView:
         self.table.setHorizontalHeaderLabels(list(_PREVIEW_COLUMNS))
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         polish_table(self.table)
+        fit_columns(self.table, 0, 1)
+        self.table.setMinimumHeight(160)
+        say_when_empty(self.table, "Press Preview to see where each file would go.")
         root.addWidget(self.table, 1)
 
         # --- Summary + retry -------------------------------------------------------------
@@ -218,6 +225,9 @@ class OrganizeView:
         root.addWidget(summary_box)
 
     # --- UI helpers -----------------------------------------------------------------------
+
+    def _name_the_button(self) -> None:
+        self.organize_btn.setText("Try it" if self.dry_run_check.isChecked() else "Organize")
 
     def _labeled_row(self, label: str, edit: QWidget, button: QWidget) -> QHBoxLayout:
         from PySide6.QtWidgets import QHBoxLayout, QLabel
@@ -317,11 +327,11 @@ class OrganizeView:
         def on_done(_result: object) -> None:
             self._last_plan = captured
             self._fill_table(captured)
-            low_confidence = sum(1 for m in captured if m.date_source in _LOW_CONFIDENCE_SOURCES)
+            low_confidence = sum(is_uncertain(m.date_source) for m in captured)
             logger.info(
                 "Preview complete: %d planned move(s)%s.",
                 len(captured),
-                f", {low_confidence} low-confidence" if low_confidence else "",
+                f", {low_confidence} with an uncertain date" if low_confidence else "",
             )
             self._shell.set_status(f"Preview: {len(captured)} planned move(s)")
             self._finish_worker()
@@ -341,21 +351,18 @@ class OrganizeView:
         from PySide6.QtGui import QColor
         from PySide6.QtWidgets import QTableWidgetItem
 
-        low_confidence_bg = QColor("#fff3cd")
+        low_confidence_bg = QColor(240, 180, 40, 55)  # see-through: fits a dark window too
         self.table.setRowCount(len(plan))
         for row, move in enumerate(plan):
             taken = move.taken.strftime("%Y-%m-%d %H:%M:%S")
-            low_confidence = move.date_source in _LOW_CONFIDENCE_SOURCES
-            date_source_text = (
-                f"{move.date_source} (low confidence)" if low_confidence else move.date_source
-            )
+            low_confidence = is_uncertain(move.date_source)
             companions = f"+ {move.companion_count} companion(s)" if move.companion_count else ""
             cells = (
                 move.source.name,
                 self._destination_text(move),
                 move.action,
                 taken,
-                date_source_text,
+                describe_source(move.date_source),
                 companions,
             )
             for col, text in enumerate(cells):
@@ -368,7 +375,7 @@ class OrganizeView:
     def _apply_row_filter(self) -> None:
         only_low_confidence = self.low_confidence_only_check.isChecked()
         for row, move in enumerate(self._last_plan):
-            hide = only_low_confidence and move.date_source not in _LOW_CONFIDENCE_SOURCES
+            hide = only_low_confidence and not is_uncertain(move.date_source)
             self.table.setRowHidden(row, hide)
 
     # --- Organize / retry -----------------------------------------------------------------

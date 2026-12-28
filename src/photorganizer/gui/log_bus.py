@@ -30,6 +30,8 @@ class _LogBridge(QObject):
 
     #: Emitted for every log record: ``(formatted_message, levelno)``.
     record = Signal(str, int)
+    #: Emitted for warnings and errors as well, with the bare message.
+    warning = Signal(str)
 
 
 class QtLogHandler(logging.Handler):
@@ -48,5 +50,7 @@ class QtLogHandler(logging.Handler):
         try:
             message = self.format(record)
             self.bridge.record.emit(message, record.levelno)
+            if record.levelno >= logging.WARNING:
+                self.bridge.warning.emit(record.getMessage())
         except Exception:
             self.handleError(record)

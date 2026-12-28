@@ -25,7 +25,11 @@ from photorganizer.events import NULL_REPORTER, log_and_report
 from photorganizer.models import OperationResult
 
 if TYPE_CHECKING:
+    from PySide6.QtWidgets import QFrame
+
     from photorganizer.core.sync import LibraryDiff
+
+    from .views.settings import SettingsStore
 
 logger = logging.getLogger(__name__)
 
@@ -35,33 +39,19 @@ APP_NAME = "Photo Organizer"
 #: App icon shown in the window title bar, taskbar, and OS app switcher.
 ICON_PATH = Path(__file__).parent / "resources" / "icon.png"
 
-#: Navigation sections shown in the sidebar. Real views replace the placeholders in 09-10.
+#: The pages in the sidebar: the everyday ones first, then the tools.
 _SECTIONS = (
     "Backup",
-    "Dashboard",
-    "Import",
-    "Organize",
     "Gallery",
+    "Import",
     "Clean",
+    "History",
+    "Dashboard",
+    "Organize",
     "Convert",
     "Sync",
-    "History",
     "Settings",
 )
-
-#: Sidebar glyph per section (rendered in the nav item text; no icon assets needed).
-_SECTION_ICONS = {
-    "Backup": "🛟",
-    "Dashboard": "📊",
-    "Import": "📥",
-    "Organize": "🗂",
-    "Gallery": "🖼",
-    "Clean": "🧹",
-    "Convert": "🔄",
-    "Sync": "🔁",
-    "History": "🕘",
-    "Settings": "⚙",
-}
 
 #: Log levels offered by the panel's level filter.
 _LEVELS: tuple[tuple[str, int], ...] = (
@@ -70,248 +60,6 @@ _LEVELS: tuple[tuple[str, int], ...] = (
     ("Warning", logging.WARNING),
     ("Error", logging.ERROR),
 )
-
-
-def _theme_qss(dark: bool) -> str:
-    """Build the application stylesheet for the light or dark palette.
-
-    One accent color drives selection, primary buttons, and the progress bar; buttons
-    tagged ``variant="primary"``/``"danger"`` (see :func:`~photorganizer.gui.widgets.
-    mark_variant`) pick up their accent/red styling from here.
-    """
-    if dark:
-        surface = "#2B2E33"
-        base = "#1B1D21"
-        border = "#3C4048"
-        text = "#E6E8EB"
-        muted = "#9AA0A8"
-        hover = "#34383F"
-        nav_bg = "#1F2125"
-        selected_bg = "#2C3A55"
-        danger_hover = "#F2555A"
-        log_bg = "#16181B"
-    else:
-        surface = "#FFFFFF"
-        base = "#FFFFFF"
-        border = "#D9DDE3"
-        text = "#1E2127"
-        muted = "#6B7280"
-        hover = "#E8EBF0"
-        nav_bg = "#EDEFF3"
-        selected_bg = "#DCE7FF"
-        danger_hover = "#F2555A"
-        log_bg = "#F8F9FB"
-    accent = "#3D7EFF"
-    accent_hover = "#5B91FF"
-    accent_pressed = "#2F6AE0"
-    danger = "#E5484D"
-
-    return f"""
-    QGroupBox {{
-        border: 1px solid {border};
-        border-radius: 8px;
-        margin-top: 12px;
-        padding-top: 6px;
-        background: {surface};
-        font-weight: 600;
-    }}
-    QGroupBox::title {{
-        subcontrol-origin: margin;
-        left: 10px;
-        padding: 0 4px;
-        color: {muted};
-    }}
-
-    QLabel#viewTitle {{
-        font-size: 20px;
-        font-weight: 700;
-    }}
-    QLabel#viewSubtitle {{
-        color: {muted};
-    }}
-
-    QPushButton {{
-        border: 1px solid {border};
-        border-radius: 6px;
-        padding: 6px 16px;
-        background: {surface};
-    }}
-    QPushButton:hover {{ background: {hover}; }}
-    QPushButton:disabled {{ color: {muted}; background: transparent; }}
-    QPushButton[variant="primary"] {{
-        background: {accent};
-        border-color: {accent};
-        color: white;
-        font-weight: 600;
-    }}
-    QPushButton[variant="primary"]:hover {{ background: {accent_hover}; }}
-    QPushButton[variant="primary"]:pressed {{ background: {accent_pressed}; }}
-    QPushButton[variant="primary"]:disabled {{
-        background: {border};
-        border-color: {border};
-        color: {muted};
-    }}
-    QPushButton[variant="danger"] {{
-        background: {danger};
-        border-color: {danger};
-        color: white;
-        font-weight: 600;
-    }}
-    QPushButton[variant="danger"]:hover {{ background: {danger_hover}; }}
-    QPushButton[variant="danger"]:disabled {{
-        background: {border};
-        border-color: {border};
-        color: {muted};
-    }}
-
-    QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
-        border: 1px solid {border};
-        border-radius: 6px;
-        padding: 4px 8px;
-        background: {base};
-        selection-background-color: {accent};
-    }}
-    QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
-        border-color: {accent};
-    }}
-
-    QListWidget#nav {{
-        background: {nav_bg};
-        border: none;
-        border-right: 1px solid {border};
-        padding: 6px 4px;
-        outline: none;
-        font-size: 14px;
-    }}
-    QListWidget#nav::item {{
-        padding: 10px 12px;
-        margin: 2px 4px;
-        border-radius: 6px;
-        color: {text};
-    }}
-    QListWidget#nav::item:hover {{ background: {hover}; }}
-    QListWidget#nav::item:selected {{
-        background: {selected_bg};
-        color: {text};
-        font-weight: 600;
-    }}
-    QLabel#appTitle {{
-        font-size: 15px;
-        font-weight: 700;
-        padding: 12px 14px 6px 14px;
-    }}
-    QWidget#sidebar {{
-        background: {nav_bg};
-        border-right: 1px solid {border};
-    }}
-
-    QTableWidget {{
-        border: 1px solid {border};
-        border-radius: 8px;
-        background: {base};
-        gridline-color: {border};
-    }}
-    QHeaderView::section {{
-        background: {surface};
-        border: none;
-        border-bottom: 1px solid {border};
-        padding: 6px 8px;
-        font-weight: 600;
-        color: {muted};
-    }}
-
-    QTabWidget::pane {{
-        border: 1px solid {border};
-        border-radius: 8px;
-        top: -1px;
-    }}
-    QTabBar::tab {{
-        padding: 7px 16px;
-        border: 1px solid transparent;
-        border-bottom: none;
-        border-top-left-radius: 6px;
-        border-top-right-radius: 6px;
-        color: {muted};
-    }}
-    QTabBar::tab:hover {{ color: {text}; }}
-    QTabBar::tab:selected {{
-        background: {surface};
-        border-color: {border};
-        color: {text};
-        font-weight: 600;
-    }}
-
-    QProgressBar {{
-        border: 1px solid {border};
-        border-radius: 6px;
-        background: {base};
-        text-align: center;
-        min-height: 14px;
-    }}
-    QProgressBar::chunk {{
-        background: {accent};
-        border-radius: 5px;
-    }}
-
-    QPlainTextEdit#logPanel {{
-        background: {log_bg};
-        border: 1px solid {border};
-        border-radius: 8px;
-        font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
-        font-size: 12px;
-    }}
-
-    QStatusBar {{ border-top: 1px solid {border}; }}
-    QSplitter::handle:vertical {{ height: 6px; }}
-    QToolTip {{
-        border: 1px solid {border};
-        border-radius: 4px;
-        padding: 4px 6px;
-    }}
-    """
-
-
-def apply_theme(app: object, theme: str = "Light") -> None:
-    """Apply the Fusion style with a light or dark palette and the app stylesheet.
-
-    ``theme`` is ``"Light"`` or ``"Dark"`` (as persisted by Settings); any other value is
-    treated as Light. Callable at startup and live from the Settings view.
-    """
-    from PySide6.QtGui import QColor, QPalette
-    from PySide6.QtWidgets import QApplication
-
-    assert isinstance(app, QApplication)
-    app.setStyle("Fusion")
-
-    palette = QPalette()
-    if theme == "Dark":
-        palette.setColor(QPalette.ColorRole.Window, QColor(0x23, 0x25, 0x29))
-        palette.setColor(QPalette.ColorRole.Base, QColor(0x1B, 0x1D, 0x21))
-        palette.setColor(QPalette.ColorRole.AlternateBase, QColor(0x2B, 0x2E, 0x33))
-        palette.setColor(QPalette.ColorRole.Text, QColor(0xE6, 0xE8, 0xEB))
-        palette.setColor(QPalette.ColorRole.WindowText, QColor(0xE6, 0xE8, 0xEB))
-        palette.setColor(QPalette.ColorRole.Button, QColor(0x33, 0x36, 0x3B))
-        palette.setColor(QPalette.ColorRole.ButtonText, QColor(0xE6, 0xE8, 0xEB))
-        palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(0x2B, 0x2E, 0x33))
-        palette.setColor(QPalette.ColorRole.ToolTipText, QColor(0xE6, 0xE8, 0xEB))
-        palette.setColor(QPalette.ColorRole.Highlight, QColor(0x3D, 0x7E, 0xFF))
-        palette.setColor(QPalette.ColorRole.HighlightedText, QColor(0xFF, 0xFF, 0xFF))
-    else:
-        palette.setColor(QPalette.ColorRole.Window, QColor(0xF5, 0xF6, 0xF8))
-        palette.setColor(QPalette.ColorRole.Base, QColor(0xFF, 0xFF, 0xFF))
-        palette.setColor(QPalette.ColorRole.AlternateBase, QColor(0xEC, 0xEE, 0xF2))
-        palette.setColor(QPalette.ColorRole.Text, QColor(0x1E, 0x21, 0x27))
-        palette.setColor(QPalette.ColorRole.WindowText, QColor(0x1E, 0x21, 0x27))
-        palette.setColor(QPalette.ColorRole.Button, QColor(0xEC, 0xEE, 0xF2))
-        palette.setColor(QPalette.ColorRole.ButtonText, QColor(0x1E, 0x21, 0x27))
-        palette.setColor(QPalette.ColorRole.Highlight, QColor(0x3D, 0x7E, 0xFF))
-        palette.setColor(QPalette.ColorRole.HighlightedText, QColor(0xFF, 0xFF, 0xFF))
-    if theme == "Dark":
-        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(0x7A, 0x80, 0x88))
-    else:
-        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(0x9A, 0xA0, 0xA8))
-    app.setPalette(palette)
-    app.setStyleSheet(_theme_qss(theme == "Dark"))
 
 
 def build_log_panel() -> object:
@@ -425,12 +173,14 @@ class MainWindow:
     """
 
     def __init__(self, handler: object) -> None:
-        from PySide6.QtCore import Qt
+        from PySide6.QtCore import QSize, Qt
         from PySide6.QtWidgets import (
             QHBoxLayout,
             QLabel,
             QListWidget,
+            QListWidgetItem,
             QProgressBar,
+            QPushButton,
             QSplitter,
             QStackedWidget,
             QVBoxLayout,
@@ -443,6 +193,7 @@ class MainWindow:
 
         from PySide6.QtGui import QIcon
 
+        from .theme import section_icon
         from .window import AppWindow
 
         self.window = AppWindow()
@@ -454,16 +205,17 @@ class MainWindow:
         self.nav = QListWidget()
         self.nav.setObjectName("nav")
         self.nav.setFixedWidth(190)
+        self.nav.setIconSize(QSize(20, 20))
         self.stack = QStackedWidget()
+        self._when_shown: dict[str, list[Callable[[], None]]] = {}
 
         for section in _SECTIONS:
-            self.nav.addItem(f"{_SECTION_ICONS.get(section, '')}  {section}".strip())
+            self.nav.addItem(QListWidgetItem(section_icon(section), f" {section}"))
             self.add_view(self._placeholder_view(section))
-        self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
-        self.nav.setCurrentRow(0)
+        self.nav.currentRowChanged.connect(self._on_page_changed)
 
         # Sidebar: app title above the navigation list, sharing its background.
-        app_title = QLabel("📸 Photo Organizer")
+        app_title = QLabel(APP_NAME)
         app_title.setObjectName("appTitle")
         sidebar = QWidget()
         sidebar.setObjectName("sidebar")
@@ -483,9 +235,9 @@ class MainWindow:
         top.setLayout(nav_and_stack)
 
         # Log panel below the views, in a resizable splitter.
-        self.log_panel = build_log_panel()
-        assert isinstance(self.log_panel, LogPanel)
+        self.log_panel = LogPanel()
         handler.bridge.record.connect(self.log_panel.append_record)
+        handler.bridge.warning.connect(self._show_notice)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(top)
@@ -496,7 +248,9 @@ class MainWindow:
         central = QWidget()
         outer = QVBoxLayout(central)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(splitter)
+        outer.setSpacing(0)
+        outer.addWidget(splitter, 1)
+        outer.addWidget(self._build_notice())
         self.window.setCentralWidget(central)
 
         # Status bar with a progress bar (hidden while idle).
@@ -507,15 +261,79 @@ class MainWindow:
         self.progress.setVisible(False)
         self.status_label = QLabel("Ready")
         status = self.window.statusBar()
+        status.setContentsMargins(8, 2, 8, 2)
         status.addWidget(self.status_label, 1)
         status.addPermanentWidget(self.progress)
+        self.log_btn = QPushButton()
+        self.log_btn.setObjectName("logToggle")
+        self.log_btn.setCheckable(True)
+        self.log_btn.toggled.connect(self._show_log)
+        status.addPermanentWidget(self.log_btn)
+        self._show_log(False)
+        self.nav.setCurrentRow(0)
+
+    def _build_notice(self) -> QFrame:
+        """The bar for the latest warning, which otherwise only the hidden log would show."""
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton
+
+        self.notice = QFrame()
+        self.notice.setObjectName("notice")
+        self.notice_label = QLabel()
+        self.notice_label.setWordWrap(True)
+        self.notice_label.setTextFormat(Qt.TextFormat.PlainText)
+        details = QPushButton("Show log")
+        details.clicked.connect(lambda: self.log_btn.setChecked(True))
+        close = QPushButton("Close")
+        close.clicked.connect(self._clear_notice)
+        row = QHBoxLayout(self.notice)
+        row.setContentsMargins(12, 6, 8, 6)
+        row.addWidget(self.notice_label, 1)
+        row.addWidget(details)
+        row.addWidget(close)
+        self._clear_notice()
+        return self.notice
+
+    def _show_notice(self, text: str) -> None:
+        self._notices += 1
+        if self.log_btn.isChecked():
+            return
+        more = f"  ({self._notices - 1:,} more in the log)" if self._notices > 1 else ""
+        self.notice_label.setText(f"⚠  {text}{more}")
+        self.notice.setVisible(True)
+
+    def _clear_notice(self) -> None:
+        self._notices = 0
+        self.notice.setVisible(False)
+
+    def _show_log(self, visible: bool) -> None:
+        self.log_panel.widget.setVisible(visible)
+        self.log_btn.setText("Hide log" if visible else "Show log")
+        if visible:
+            self._clear_notice()
+
+    def _on_page_changed(self, row: int) -> None:
+        from .workers import running_workers
+
+        self.stack.setCurrentIndex(row)
+        self._clear_notice()
+        if not any(not job.background for job in running_workers()):
+            self.set_status("Ready")  # what the last page reported says nothing about this one
+        for tell in self._when_shown.get(_SECTIONS[row], ()):
+            tell()
+
+    def when_shown(self, section: str, tell: Callable[[], None]) -> None:
+        """Call ``tell`` every time the user opens ``section``."""
+        self._when_shown.setdefault(section, []).append(tell)
 
     def add_view(self, widget: object) -> None:
         """Register a feature view widget into the navigation stack."""
         from PySide6.QtWidgets import QWidget
 
+        from .widgets import scrollable
+
         assert isinstance(widget, QWidget)
-        self.stack.addWidget(widget)
+        self.stack.addWidget(scrollable(widget))
 
     def replace_view(self, section: str, widget: object) -> None:
         """Swap the placeholder for ``section`` (e.g. ``"Organize"``) with a real view.
@@ -526,10 +344,12 @@ class MainWindow:
         """
         from PySide6.QtWidgets import QWidget
 
+        from .widgets import scrollable
+
         assert isinstance(widget, QWidget)
         index = _SECTIONS.index(section)
         old = self.stack.widget(index)
-        self.stack.insertWidget(index, widget)
+        self.stack.insertWidget(index, scrollable(widget))
         if old is not None:
             self.stack.removeWidget(old)
             old.deleteLater()
@@ -545,6 +365,28 @@ class MainWindow:
         """
         if section in _SECTIONS:
             self.nav.setCurrentRow(_SECTIONS.index(section))
+
+    def remember_layout(self, store: SettingsStore) -> None:
+        """Put the window where it was last time, and save that again when it closes."""
+        from PySide6.QtCore import QByteArray
+
+        from .views.settings import SettingsKey
+
+        saved = QByteArray.fromHex(store.get_str(SettingsKey.WINDOW_GEOMETRY).encode())
+        if not saved.isEmpty():
+            self.window.restoreGeometry(saved)
+        self.log_btn.setChecked(store.get_bool(SettingsKey.SHOW_LOG))
+
+        def save() -> None:
+            geometry = bytes(self.window.saveGeometry().data()).hex()
+            store.update(
+                {
+                    SettingsKey.WINDOW_GEOMETRY: geometry,
+                    SettingsKey.SHOW_LOG: self.log_btn.isChecked(),
+                }
+            )
+
+        self.window.about_to_close = save
 
     def set_progress(self, value: int, maximum: int = 100) -> None:
         """Update the status-bar progress bar (call from the main thread / a slot).
@@ -676,6 +518,7 @@ def main() -> int:
     from photorganizer.logging_setup import configure_logging, set_level
 
     from .log_bus import QtLogHandler
+    from .theme import apply_theme
 
     handler = QtLogHandler()
     configure_logging(extra_handlers=[handler], file_logging=True)
@@ -752,6 +595,7 @@ def main() -> int:
     window.replace_view("Settings", settings.widget)
 
     window.goto("Backup")
+    window.remember_layout(store)
     window.window.show()
 
     _tell_user("Photo Organizer started.")

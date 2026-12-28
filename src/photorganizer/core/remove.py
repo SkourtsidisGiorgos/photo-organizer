@@ -4,15 +4,16 @@ Choosing what to delete is the slow part, so it should only have to happen once.
 trash of the drive they are on, as one operation per drive, and :func:`undo` brings both back.
 
 On the other drive a file is deleted only if it is at the same place and has the same content.
-Anything else stays: a different photo that happens to have that name, or a copy that is filed
-elsewhere. If that drive isn't connected, nothing is lost either: the deletion is remembered (see
+Anything else stays: a different photo that happens to have that name, a copy that is filed
+elsewhere, or a duplicate if the one that was kept isn't there as well. If that drive isn't
+connected, nothing is lost either: the deletion is remembered (see
 :func:`photorganizer.core.trash.deleted_files`), and the next sync offers to repeat it there.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -48,6 +49,8 @@ class RemoveReport:
     not_on_other: list[str] = field(default_factory=list)
     #: On the other drive under that name, but with other content or unreadable. Left alone.
     different_on_other: list[str] = field(default_factory=list)
+    #: On the other drive, but the file that was kept instead is not. Left alone.
+    needed_on_other: list[str] = field(default_factory=list)
 
     def describe(self) -> str:
         """What happened, in a sentence for the user."""
@@ -62,6 +65,11 @@ class RemoveReport:
             parts.append(
                 f"{len(self.different_on_other):,} kept on the other drive because the content "
                 "there is different"
+            )
+        if self.needed_on_other:
+            parts.append(
+                f"{len(self.needed_on_other):,} kept on the other drive because the one you keep "
+                "is not there"
             )
         return "; ".join(parts) + "."
 
@@ -123,12 +131,15 @@ def delete_selected(
     files: Sequence[Path],
     *,
     other_root: Path | None = None,
+    kept: Mapping[Path, Sequence[Path]] | None = None,
     reporter: ProgressReporter = NULL_REPORTER,
 ) -> RemoveReport:
     """Move ``files`` from the library at ``root`` to its trash, and their copies likewise.
 
     ``other_root`` is the library's folder on the other drive. A file that can't be deleted here
-    isn't deleted there. Raises ``ValueError`` if the two folders overlap.
+    isn't deleted there. ``kept`` names the files that a file is deleted in favour of: on the other
+    drive it goes only if one of those is there too, with the same content. That they are still
+    here is up to the caller. Raises ``ValueError`` if the two folders overlap.
     """
     if other_root is not None:
         _check_roots(root, other_root)
@@ -144,7 +155,20 @@ def delete_selected(
         return report
 
     copies: dict[Path, str] = {}
-    known = digest_lookup(other_root)
+    known_here, known_there = digest_lookup(root), digest_lookup(other_root)
+
+    def is_there(path: Path) -> bool:
+        """Whether the other drive has the same file as ``path`` at the same place."""
+        copy = other_root / path.relative_to(root)
+        try:
+            if not copy.is_file():
+                return False
+            return (known_here(path) or checksum(path)) == (known_there(copy) or checksum(copy))
+        except OSError as exc:
+            logger.warning("Cannot compare %s with %s: %s", path, copy, exc)
+            return False
+
+    stays: dict[Path, bool] = {}  # many files can go in favour of the same one
     for path in report.library.deleted:
         relative = path.relative_to(root)
         copy = other_root / relative
@@ -152,14 +176,21 @@ def delete_selected(
             if not copy.is_file():
                 report.not_on_other.append(relative.as_posix())
                 continue
-            found = known(copy) or checksum(copy)
+            found = known_there(copy) or checksum(copy)
         except OSError as exc:
             logger.warning("Cannot read %s: %s", copy, exc)
             found = ""
-        if found and found == checksums.get(path):
-            copies[copy] = found
-        else:
+        if not found or found != checksums.get(path):
             report.different_on_other.append(relative.as_posix())
+            continue
+        if kept is not None and path in kept:
+            for keeper in kept[path]:
+                if keeper not in stays:
+                    stays[keeper] = is_there(keeper)
+            if not any(stays[keeper] for keeper in kept[path]):
+                report.needed_on_other.append(relative.as_posix())
+                continue
+        copies[copy] = found
     report.other = _trash_on(other_root, list(copies), copies.get, reporter)
     _note(report)
     return report

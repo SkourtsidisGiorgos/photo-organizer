@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 import humanize
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -63,6 +63,8 @@ _MARKS: Final[dict[str, str]] = {
     "problem": "⚠",
 }
 _NOTE_COLOURS: Final = {"good": "#1F8A4C", "normal": "#8A5A00", "urgent": "#C0392B"}
+_CONNECTED: Final = "#2E9E5B"
+_NOT_CONNECTED: Final = "#8A919C"
 _WATCH_DRIVES_MS: Final = 3000
 #: A check for damage that was stopped goes on where it was if it is started again this soon.
 _CHECK_COUNTS_FOR: Final = timedelta(days=1)
@@ -164,6 +166,7 @@ class BackupView(PhonePage):
         layout = QVBoxLayout(box)
         self.edits: list[QLineEdit] = []
         self.drive_labels: list[QLabel] = []
+        self.drive_dots: list[QLabel] = []
         self._browse_buttons: list[QPushButton] = []
         keys = (SettingsKey.LAST_SYNC_ROOT_A, SettingsKey.LAST_SYNC_ROOT_B)
         for letter, key in zip("AB", keys, strict=True):
@@ -178,8 +181,13 @@ class BackupView(PhonePage):
             row.addWidget(browse)
             label = QLabel()
             label.setWordWrap(True)
+            dot = QLabel()
+            state = QHBoxLayout()
+            state.addWidget(dot, 0, Qt.AlignmentFlag.AlignTop)
+            state.addWidget(label, 1)
             layout.addLayout(row)
-            layout.addWidget(label)
+            layout.addLayout(state)
+            self.drive_dots.append(dot)
             self.edits.append(edit)
             self._browse_buttons.append(browse)
             self.drive_labels.append(label)
@@ -361,11 +369,11 @@ class BackupView(PhonePage):
         if not place:
             return _NOT_CHOSEN
         if not Path(place).is_dir():
-            state = "○ Not connected."
+            state = "Not connected."
         elif facts is None or not facts.files:
-            return "● Connected. No photos known here yet."
+            return "Connected. No photos known here yet."
         else:
-            state = f"● Connected, {facts.files:,} files."
+            state = f"Connected, {facts.files:,} files."
         if facts is None:
             return state
         now = datetime.now(UTC)
@@ -376,8 +384,13 @@ class BackupView(PhonePage):
         return f"{state} {facts.health.text}"
 
     def _show_drives(self) -> None:
-        for place, label in zip(self._places(), self.drive_labels, strict=True):
+        for place, label, dot in zip(
+            self._places(), self.drive_labels, self.drive_dots, strict=True
+        ):
             label.setText(self._describe(place))
+            connected = bool(place) and Path(place).is_dir()
+            dot.setText("●" if connected else "○")
+            dot.setStyleSheet(f"color: {_CONNECTED if connected else _NOT_CONNECTED};")
         self._clear_notes()
         if self._outcome is not None:
             self._add_note(*self._outcome)

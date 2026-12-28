@@ -184,12 +184,13 @@ def test_clean_deletes_only_the_files_it_listed(
     section.dir_edit.setText(str(photos))
     section.dimension_spin.setValue(100)
     _settle(qtbot, section.signals.scan_finished, section._on_scan)
-    assert section.table.rowCount() == 1
+    assert section.tiles.count() == 1
+    section.keep_none_btn.click()
 
     # Changed after the scan, before pressing Delete: must not widen what gets deleted.
     section.dimension_spin.setValue(1000)
     section.dir_edit.setText(str(elsewhere))
-    section.confirm_delete = lambda _count: True
+    section.confirm_delete = lambda _files, _size: True
     _settle(qtbot, section.signals.delete_finished, section._on_delete)
 
     assert not tiny.exists()
@@ -413,13 +414,13 @@ def test_a_sync_plan_runs_only_once(qtbot, sync_view: SyncView, drives) -> None:
     a, b = drives
     _write(a / "1.jpg", b"one")
     _settle(qtbot, sync_view.signals.job_finished, sync_view._on_compare)
-    assert sync_view.tabs.tabText(1) == "Missing in B (1)"
+    assert sync_view.tabs.tabText(1) == "Only on A (1)"
     assert sync_view.sync_btn.isEnabled()
     _settle(qtbot, sync_view.signals.job_finished, sync_view._on_sync)
     assert (b / "1.jpg").exists()
     assert "1 copied" in sync_view.summary_label.text()
     assert not sync_view.sync_btn.isEnabled()
-    assert sync_view.tabs.tabText(1) == "Missing in B"
+    assert sync_view.tabs.tabText(1) == "Only on A"
 
 
 def test_picking_another_drive_drops_the_plan(qtbot, sync_view: SyncView, drives, tmp_path) -> None:

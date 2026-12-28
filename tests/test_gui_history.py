@@ -41,7 +41,10 @@ def _rows(view: HistoryView) -> list[str]:
 def _open(qtbot, view: HistoryView) -> None:
     view._shell.goto("Backup")
     view._shell.goto("History")
-    qtbot.waitUntil(lambda: view._worker is None and view.status_label.text() != "", timeout=5000)
+    texts = view.empty_label, view.status_label
+    qtbot.waitUntil(
+        lambda: view._worker is None and any(label.text() for label in texts), timeout=5000
+    )
 
 
 def test_opening_the_page_shows_both_drives(
@@ -51,7 +54,7 @@ def test_opening_the_page_shows_both_drives(
     view._store.set(SettingsKey.LAST_SYNC_ROOT_A, str(one))
     view._store.set(SettingsKey.LAST_SYNC_ROOT_B, str(two))
     _open(qtbot, view)
-    assert view.status_label.text() == NOTHING_YET
+    assert view.empty_label.text() == NOTHING_YET
 
     history.note("On one.", one)
     history.note("On both.", one, two)
@@ -83,7 +86,7 @@ def test_drives_are_found_without_being_chosen(
     qtbot, view: HistoryView, drives: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _open(qtbot, view)
-    assert view.status_label.text() == NOT_CONNECTED
+    assert view.empty_label.text() == NOT_CONNECTED
     history.note("Found me.", drives[0])
     monkeypatch.setattr(disks, "external_drives", lambda: [drives[0]])
     view.refresh_btn.click()

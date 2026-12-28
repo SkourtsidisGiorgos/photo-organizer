@@ -92,7 +92,9 @@ def test_clean_view_mounts(qtbot, _store: SettingsStore) -> None:
     assert view.tabs.count() == 5
 
 
-def test_clean_blurry_scan_populates_table(qtbot, _store: SettingsStore, tmp_path: Path) -> None:
+def test_clean_blurry_scan_shows_what_it_found(
+    qtbot, _store: SettingsStore, tmp_path: Path
+) -> None:
     src = tmp_path / "photos"
     _flat_jpeg(src / "flat.jpg")
     _noise_jpeg(src / "sharp.jpg")
@@ -109,8 +111,8 @@ def test_clean_blurry_scan_populates_table(qtbot, _store: SettingsStore, tmp_pat
     QApplication.processEvents()
 
     # The flat image is flagged blurry; the sharp one is not.
-    assert section.table.rowCount() == 1
-    assert "flat.jpg" in section.table.item(0, 0).text()
+    assert section.tiles.count() == 1
+    assert "flat.jpg" in section.tiles.item(0).text()
     # Scan must not delete anything.
     assert (src / "flat.jpg").exists()
 
@@ -131,10 +133,11 @@ def test_clean_pairs_scan_then_guarded_delete(qtbot, _store: SettingsStore, tmp_
     with qtbot.waitSignal(section.signals.scan_finished, timeout=5000):
         section._on_scan()
     QApplication.processEvents()
-    assert section.table.rowCount() == 1
+    assert section.tiles.count() == 1
 
     # Replace the confirm dialog so no modal blocks; confirm the delete proceeds.
-    section.confirm_delete = lambda _count: True
+    section.keep_none_btn.click()
+    section.confirm_delete = lambda _files, _size: True
     with qtbot.waitSignal(section.signals.delete_finished, timeout=5000):
         section._on_delete()
     QApplication.processEvents()
@@ -162,7 +165,8 @@ def test_clean_delete_aborts_when_not_confirmed(
     QApplication.processEvents()
 
     # Decline the confirm: nothing is deleted.
-    section.confirm_delete = lambda _count: False
+    section.keep_none_btn.click()
+    section.confirm_delete = lambda _files, _size: False
     section._on_delete()
     QApplication.processEvents()
     assert jpg.exists()

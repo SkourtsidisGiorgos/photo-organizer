@@ -1,43 +1,58 @@
-"""Clean view — duplicates, blurry, small images, DNG+JPG pairs (prompt 10).
+"""Clean view: duplicates, similar photos, blurry ones, small images, and JPGs with a RAW.
 
-One screen with a :class:`~PySide6.QtWidgets.QTabWidget` of four sub-sections, one per
-cleaner. Each sub-section is a :class:`_CleanSection`: a directory picker, the cleaner's
-options, a **Scan** button that previews candidates in a table on a :class:`Worker` (no
-deletion), and a **Delete** button that is preview-first — it shows a confirm dialog with the
-count of files to remove, and only on confirmation runs the irreversible delete on a worker.
-
-Subclasses supply the table columns, the scan callable (find_* core function), a row
-formatter, and the delete callable (clean_*/apply core function). This keeps the four
-sections consistent and mirrors the Organize view's worker wiring. All user-visible output
-goes through ``logging`` (and thus the shared log panel); there is no ``print`` here.
+Duplicates and Similar photos come in groups, of which one stays, and have views of their own. The
+other three are :class:`_CleanSection`: one list of photos, shown as pictures. Searching never
+deletes anything, and nothing is marked at first: a photo goes only if the user unticks it, and is
+deleted from both drives unless the user wants that differently.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 from abc import abstractmethod
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Final, Generic, TypeVar
 
 import humanize
-from PySide6.QtCore import QObject, Signal, SignalInstance
+from PySide6.QtCore import QObject, Qt, QUrl, Signal, SignalInstance
+from PySide6.QtGui import QDesktopServices, QIcon
+from PySide6.QtWidgets import (
+    QDoubleSpinBox,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidgetItem,
+    QPushButton,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
-from photorganizer.core import clean, trash
+from photorganizer.core import clean, library, remove, thumbnails
 from photorganizer.gui.views.duplicates import DuplicatesReviewSection
-from photorganizer.gui.views.settings import SettingsKey, SettingsStore
+from photorganizer.gui.views.other_drive import OtherDrive
+from photorganizer.gui.views.settings import SettingsKey, SettingsStore, follow_library
 from photorganizer.gui.views.similar import SimilarReviewSection
+from photorganizer.gui.widgets import make_header, mark_variant, picture_icon
+from photorganizer.gui.widgets.photo_tiles import PhotoTiles
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import OperationResult
 
 if TYPE_CHECKING:
-    from PySide6.QtWidgets import QHBoxLayout, QWidget
-
     from photorganizer.gui.app import MainWindow
 
 logger = logging.getLogger(__name__)
 
-T = TypeVar("T")
+#: Pictures made in one go. After that, the ones that are on screen by then come first.
+_PICTURES_AT_ONCE: Final = 4
+#: Pictures kept in memory. A long list would need gigabytes for all of them.
+_MAX_PICTURES: Final = 600
+
+T = TypeVar("T", clean.BlurCandidate, clean.SmallCandidate, clean.PairCandidate)
 
 
 class _SectionSignals(QObject):
@@ -47,151 +62,256 @@ class _SectionSignals(QObject):
     scan_finished = Signal()
     #: Emitted on the UI thread whenever a Delete job has fully settled.
     delete_finished = Signal()
+    #: Emitted when all tiles on screen have their picture.
+    pictures_shown = Signal()
 
 
 class _CleanSection(Generic[T]):
-    """Base for one cleaner sub-section: dir picker + Scan (preview) + guarded Delete.
+    """One list of photos to look through: search, untick what can go, delete."""
 
-    Concrete sections implement :meth:`scan`, :meth:`columns`, :meth:`row_for`, and
-    :meth:`delete`. ``confirm_delete`` is an attribute so tests can replace it to avoid a
-    blocking modal dialog.
-    """
-
-    noun = "file(s)"
+    #: What is looked for, in the plural.
+    noun = "photos"
+    #: Said above the photos before the first search.
+    explanation = ""
 
     def __init__(self, shell: MainWindow, store: SettingsStore) -> None:
-        from PySide6.QtWidgets import (
-            QAbstractItemView,
-            QGroupBox,
-            QHBoxLayout,
-            QHeaderView,
-            QLineEdit,
-            QPushButton,
-            QTableWidget,
-            QVBoxLayout,
-            QWidget,
-        )
-
         self._shell = shell
         self._store = store
         self._worker: Worker | None = None
         self._total = 0
+        #: One for each tile, in the same order.
         self._candidates: list[T] = []
-        #: The folder the current candidates were found in, whatever the path field says now.
+        #: The folder they were found in, whatever the folder field says now.
         self._scanned_directory: Path | None = None
-        self._last_operation_id: str | None = None
-        self._last_directory: Path | None = None
+        self._last_report: remove.RemoveReport | None = None
+        self._before_delete: list[T] = []
+        self._items: dict[Path, QListWidgetItem] = {}
+        #: Photos whose picture is shown or was tried, the oldest first.
+        self._pictures: dict[Path, None] = {}
+        self._picture_worker: Worker | None = None
         self.signals = _SectionSignals()
-        #: Replaceable confirm hook: returns True to proceed with deletion.
-        self.confirm_delete: Callable[[int], bool] = self._confirm_delete_dialog
-
-        from photorganizer.gui.widgets import mark_variant, polish_table
+        #: Replaceable confirm hook (files, bytes) -> proceed?; tests swap this out.
+        self.confirm_delete: Callable[[int, int], bool] = self._confirm_delete_dialog
 
         self.widget = QWidget()
         root = QVBoxLayout(self.widget)
         root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(10)
+        root.setSpacing(8)
 
-        paths_box = QGroupBox("Folder")
-        paths_layout = QVBoxLayout(paths_box)
-        self.dir_edit = QLineEdit(store.get_str(SettingsKey.LAST_CLEAN_DIR))
-        self.dir_edit.setPlaceholderText("Folder to scan")
+        self.dir_edit = QLineEdit()
+        find = functools.partial(store.library, SettingsKey.LAST_CLEAN_DIR)
+        follow_library(shell, "Clean", self.dir_edit, find)
+        self.dir_edit.setPlaceholderText("The folder with your photos")
         browse = QPushButton("Browse…")
         browse.clicked.connect(self._on_browse)
-        paths_layout.addLayout(self._labeled_row("Folder:", self.dir_edit, browse))
-        root.addWidget(paths_box)
-
-        options = self.build_options()
-        if options is not None:
-            root.addWidget(options)
-
-        actions = QHBoxLayout()
-        self.scan_btn = QPushButton("Scan")
+        self.scan_btn = QPushButton(f"Find {self.noun}")
         mark_variant(self.scan_btn, "primary")
-        self.scan_btn.setToolTip("Preview candidates — nothing is deleted")
         self.scan_btn.clicked.connect(self._on_scan)
-        self.delete_btn = QPushButton("Delete")
-        mark_variant(self.delete_btn, "danger")
-        self.delete_btn.setToolTip("Move the files listed below to the trash")
-        self.delete_btn.setEnabled(False)
-        self.delete_btn.clicked.connect(self._on_delete)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self._on_cancel)
-        actions.addWidget(self.scan_btn)
-        actions.addWidget(self.delete_btn)
-        actions.addWidget(self.cancel_btn)
-        actions.addStretch(1)
-        root.addLayout(actions)
+        self.other = OtherDrive(shell, store, self.dir_edit)
+        root.addLayout(self.other.rows(browse, self.scan_btn, self.cancel_btn))
 
-        cols = self.columns()
-        self.table = QTableWidget(0, len(cols))
-        self.table.setHorizontalHeaderLabels(list(cols))
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        polish_table(self.table)
-        root.addWidget(self.table, 1)
-
-        from PySide6.QtWidgets import QLabel
-
-        self.summary_label = QLabel("No scan yet.")
+        if (options := self.build_options()) is not None:
+            root.addLayout(options)
+        self.summary_label = QLabel(self.explanation)
         self.summary_label.setWordWrap(True)
         root.addWidget(self.summary_label)
 
-        undo_row = QHBoxLayout()
+        self.tiles = PhotoTiles()
+        self.tiles.setMinimumHeight(290)
+        self.tiles.itemChanged.connect(self._on_tick)
+        self.tiles.itemDoubleClicked.connect(self._open)
+        self.tiles.view_changed.connect(self._load_pictures)
+        root.addWidget(self.tiles, 1)
+
+        actions = QHBoxLayout()
+        self.keep_all_btn = QPushButton("Tick all")
+        self.keep_all_btn.clicked.connect(lambda: self._tick_all(True))
+        self.keep_none_btn = QPushButton("Untick all")
+        self.keep_none_btn.clicked.connect(lambda: self._tick_all(False))
         self.undo_btn = QPushButton("Undo")
         mark_variant(self.undo_btn, "primary")
-        self.undo_btn.setToolTip("Restore the files just moved to trash to their original paths")
         self.undo_btn.setVisible(False)
         self.undo_btn.clicked.connect(self._on_undo)
-        undo_row.addWidget(self.undo_btn)
-        undo_row.addStretch(1)
-        root.addLayout(undo_row)
+        self.delete_btn = QPushButton()
+        mark_variant(self.delete_btn, "danger")
+        self.delete_btn.clicked.connect(self._on_delete)
+        actions.addWidget(self.keep_all_btn)
+        actions.addWidget(self.keep_none_btn)
+        actions.addStretch(1)
+        actions.addWidget(self.undo_btn)
+        actions.addWidget(self.delete_btn)
+        root.addLayout(actions)
+        self._set_running(False)
 
     # --- Subclass hooks -------------------------------------------------------------------
 
-    def build_options(self) -> QWidget | None:
-        """Return an options widget for this section, or ``None`` if it has no options."""
+    def build_options(self) -> QHBoxLayout | None:
+        """The options of this section, or ``None`` if it has none."""
         return None
 
     def read_options(self) -> None:
         """Copy option widgets into plain attributes; :meth:`scan` runs off the UI thread."""
 
     @abstractmethod
-    def columns(self) -> Sequence[str]:
-        """Return the table column headers."""
-
-    @abstractmethod
     def scan(self, directory: Path, reporter: QtProgressReporter, cancel: CancelToken) -> list[T]:
-        """Return the candidate rows for ``directory`` (pure: no deletion)."""
+        """Return the photos to look at in ``directory`` (pure: no deletion)."""
 
     @abstractmethod
-    def row_for(self, candidate: T) -> Sequence[str]:
-        """Return the table cell texts for one candidate."""
+    def path_of(self, candidate: T) -> Path:
+        """The photo that is shown, and that can be deleted."""
 
     @abstractmethod
+    def describe(self, candidate: T) -> str:
+        """Why it is in the list, in a few words."""
+
     def delete(
-        self, directory: Path, candidates: list[T], reporter: QtProgressReporter
-    ) -> OperationResult:
-        """Move exactly ``candidates`` to the trash and return the result."""
+        self, root: Path, chosen: Sequence[T], other: Path | None, reporter: QtProgressReporter
+    ) -> remove.RemoveReport:
+        """Move exactly ``chosen`` to the trash, on the drive ``other`` too if there is one."""
+        return remove.delete_selected(
+            root, [self.path_of(c) for c in chosen], other_root=other, reporter=reporter
+        )
 
-    # --- UI helpers -----------------------------------------------------------------------
+    # --- Choosing -------------------------------------------------------------------------
 
-    def _labeled_row(self, label: str, edit: QWidget, button: QWidget) -> QHBoxLayout:
-        from PySide6.QtWidgets import QHBoxLayout, QLabel
+    def _chosen(self) -> list[T]:
+        """The photos without a tick: the ones to delete."""
+        return [
+            candidate
+            for row, candidate in enumerate(self._candidates)
+            if self.tiles.item(row).checkState() != Qt.CheckState.Checked
+        ]
 
-        row = QHBoxLayout()
-        tag = QLabel(label)
-        tag.setMinimumWidth(90)
-        row.addWidget(tag)
-        row.addWidget(edit, 1)
-        row.addWidget(button)
-        return row
+    def _on_tick(self, item: QListWidgetItem) -> None:
+        self._label(self.tiles.row(item))
+        self._update_delete_button()
+
+    def _tick_all(self, ticked: bool) -> None:
+        state = Qt.CheckState.Checked if ticked else Qt.CheckState.Unchecked
+        self.tiles.blockSignals(True)
+        for row in range(self.tiles.count()):
+            self.tiles.item(row).setCheckState(state)
+        self.tiles.blockSignals(False)
+        for row in range(self.tiles.count()):
+            self._label(row)
+        self._update_delete_button()
+
+    def _update_delete_button(self) -> None:
+        chosen = self._chosen()
+        size = humanize.naturalsize(sum(c.size for c in chosen))
+        self.delete_btn.setText(
+            f"Delete {len(chosen):,} photo(s), {size}" if chosen else "Delete unticked photos"
+        )
+        self.delete_btn.setEnabled(bool(chosen) and self._worker is None)
+
+    # --- Showing --------------------------------------------------------------------------
+
+    def _label(self, row: int) -> None:
+        """Write under a photo what it is, and what will happen to it."""
+        item, candidate = self.tiles.item(row), self._candidates[row]
+        path = self.path_of(candidate)
+        folder = path.parent
+        if self._scanned_directory is not None and folder.is_relative_to(self._scanned_directory):
+            folder = folder.relative_to(self._scanned_directory)
+        stays = item.checkState() == Qt.CheckState.Checked
+        size = humanize.naturalsize(candidate.size)
+        last = str(folder) if stays else "✕ Will be deleted"
+        self.tiles.blockSignals(True)
+        item.setText(f"{path.name}\n{self.describe(candidate)}, {size}\n{last}")
+        self.tiles.blockSignals(False)
+
+    def _show(self, candidates: list[T]) -> None:
+        self._candidates = candidates
+        self._pictures = {}
+        self.tiles.blockSignals(True)
+        self.tiles.clear()
+        self._items = {}
+        for candidate in candidates:
+            path = self.path_of(candidate)
+            self._items[path] = self.tiles.add_photo(path, "", ticked=True)
+        self.tiles.blockSignals(False)
+        for row in range(len(candidates)):
+            self._label(row)
+        self._update_delete_button()
+
+    def _take_away(self, gone: set[Path]) -> None:
+        """Drop the deleted photos from the list, and leave the rest as it is."""
+        self._candidates = [c for c in self._candidates if self.path_of(c) not in gone]
+        self.tiles.setUpdatesEnabled(False)
+        for path in gone:
+            if (item := self._items.pop(path, None)) is not None:
+                self.tiles.takeItem(self.tiles.row(item))
+        self.tiles.setUpdatesEnabled(True)
+        self._update_delete_button()
+        self._load_pictures()
+
+    def _load_pictures(self) -> None:
+        """Get the pictures of the photos on screen, a few at a time."""
+        directory = self._scanned_directory
+        if self._picture_worker is not None or directory is None:
+            return
+        wanted = [self.tiles.path_of(item) for item in self.tiles.on_screen()]
+        missing = [path for path in wanted if path not in self._pictures][:_PICTURES_AT_ONCE]
+        if not missing:
+            self.signals.pictures_shown.emit()
+            return
+        root = library.find_root(directory) or directory
+        found: dict[Path, Path] = {}
+
+        def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
+            for path in missing:
+                if cancel.is_cancelled():
+                    break
+                found[path] = thumbnails.get_thumbnail(root, path).path
+                rep.on_file(path, 0)
+            return OperationResult(processed=len(found))
+
+        def show_new(_files_done: int, _bytes_done: int) -> None:
+            """Each picture as soon as it is there: a large photo takes half a second."""
+            self.tiles.blockSignals(True)
+            for path in list(found):
+                if (item := self._items.get(path)) is not None:
+                    item.setIcon(picture_icon(found[path]))
+                del found[path]
+            self.tiles.blockSignals(False)
+            self.tiles.viewport().update()
+
+        def settle() -> None:
+            self._picture_worker = None
+            self._pictures.update(dict.fromkeys(missing))  # also those that failed: try only once
+            show_new(0, 0)
+            self.tiles.blockSignals(True)
+            on_screen = set(wanted)
+            for path in [p for p in self._pictures if p not in on_screen]:
+                if len(self._pictures) <= _MAX_PICTURES:
+                    break
+                del self._pictures[path]
+                if (item := self._items.get(path)) is not None:
+                    item.setIcon(QIcon())
+            self.tiles.blockSignals(False)
+
+        def on_done(_result: object) -> None:
+            settle()
+            self._load_pictures()
+
+        def on_failed(message: str) -> None:
+            logger.warning("Could not show some of the pictures: %s", message)
+            settle()
+
+        worker = Worker(job, QtProgressReporter(), background=True)
+        self._picture_worker = worker
+        worker.deliver_to(self.widget, on_done, on_failed, on_progress=show_new)
+        worker.start()
+
+    def _open(self, item: QListWidgetItem) -> None:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.tiles.path_of(item))))
+
+    # --- Folder ---------------------------------------------------------------------------
 
     def _on_browse(self) -> None:
-        from PySide6.QtWidgets import QFileDialog
-
         chosen = QFileDialog.getExistingDirectory(
             self.widget, "Select folder", self.dir_edit.text()
         )
@@ -210,24 +330,6 @@ class _CleanSection(Generic[T]):
         self._store.set(SettingsKey.LAST_CLEAN_DIR, text)
         return path
 
-    def _set_running(self, running: bool) -> None:
-        self.scan_btn.setEnabled(not running)
-        self.delete_btn.setEnabled(not running and bool(self._candidates))
-        self.cancel_btn.setEnabled(running)
-
-    def _confirm_delete_dialog(self, count: int) -> bool:
-        from PySide6.QtWidgets import QMessageBox
-
-        reply = QMessageBox.question(
-            self.widget,
-            "Confirm deletion",
-            f"Move {count} {self.noun} from {self._scanned_directory} to the trash? "
-            "You can undo this.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        return reply == QMessageBox.StandardButton.Yes
-
     # --- Scan -----------------------------------------------------------------------------
 
     def _on_scan(self) -> None:
@@ -237,7 +339,6 @@ class _CleanSection(Generic[T]):
         logger.info("Scanning %s…", directory)
         self._shell.set_status("Scanning…")
         self.read_options()
-
         captured: list[T] = []
 
         def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
@@ -245,102 +346,95 @@ class _CleanSection(Generic[T]):
             return OperationResult(processed=len(captured))
 
         def on_done(_result: object) -> None:
-            self._candidates = captured
             self._scanned_directory = directory
-            self._fill_table(captured)
             stopped = self._worker is not None and self._worker.is_cancelled()
-            self.summary_label.setText(
-                f"Found {len(captured)} {self.noun}"
-                + (" before the scan was stopped." if stopped else ".")
-            )
+            self._show(captured)
+            self.undo_btn.setVisible(False)
+            until = " before the search was stopped" if stopped else ""
+            if captured:
+                text = (
+                    f"{len(captured):,} {self.noun} found{until}. Ticked photos stay. Click the "
+                    "ones that can go, then press Delete. A double click opens a photo."
+                )
+            else:
+                text = f"No {self.noun} found{until}."
+            self.summary_label.setText(text)
             logger.info("Scan complete: %d %s.", len(captured), self.noun)
-            self._shell.set_status(f"Scan: {len(captured)} {self.noun}")
+            self._shell.set_status(f"{len(captured):,} {self.noun} found")
             self._finish_worker(self.signals.scan_finished)
 
         self._start_worker(job, on_done, drive_progress=True)
 
-    def _fill_table(self, candidates: list[T]) -> None:
-        from PySide6.QtWidgets import QTableWidgetItem
-
-        self.table.setRowCount(len(candidates))
-        for row, candidate in enumerate(candidates):
-            for col, text in enumerate(self.row_for(candidate)):
-                self.table.setItem(row, col, QTableWidgetItem(text))
-
     # --- Delete ---------------------------------------------------------------------------
 
+    def _confirm_delete_dialog(self, files: int, size: int) -> bool:
+        assert self._scanned_directory is not None
+        return self.other.ask(self.widget, self._scanned_directory, files, size)
+
     def _on_delete(self) -> None:
-        directory = self._scanned_directory
-        if directory is None or not self._candidates:
-            logger.warning("Scan first; nothing to delete.")
+        directory, chosen = self._scanned_directory, self._chosen()
+        if directory is None or not chosen or self._worker is not None:
             return
-        count = len(self._candidates)
-        if not self.confirm_delete(count):
+        if not self.confirm_delete(len(chosen), sum(c.size for c in chosen)):
             logger.info("Deletion cancelled by user.")
             return
-
-        candidates = list(self._candidates)
-        logger.info("Deleting %d %s…", count, self.noun)
+        root = library.find_root(directory) or directory
+        other = self.other.path_for(directory)
+        before = list(self._candidates)
+        logger.info("Deleting %d %s…", len(chosen), self.noun)
         self._shell.set_status("Deleting…")
+        reports: list[remove.RemoveReport] = []
 
-        def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
-            return self.delete(directory, candidates, rep)
+        def job(rep: QtProgressReporter, _cancel: CancelToken) -> OperationResult:
+            reports.append(self.delete(root, chosen, other, rep))
+            return OperationResult(processed=len(reports[0].library.deleted))
 
-        def on_done(result: object) -> None:
-            assert isinstance(result, OperationResult)
-            self._candidates = []
-            self.table.setRowCount(0)
-            if result.operation_id:
-                self.summary_label.setText(
-                    f"Moved {result.processed} file(s) to trash, {result.failed} failed — "
-                    f"freed {humanize.naturalsize(result.total_bytes)}."
-                )
-                self._last_operation_id = result.operation_id
-                self._last_directory = directory
-                self.undo_btn.setText(f"Undo (restore {result.processed} file(s))")
+        def on_done(_result: object) -> None:
+            report = reports[0]
+            self._take_away(set(report.library.deleted))
+            self.summary_label.setText(report.describe())
+            if report.library.operation_id is not None:
+                self._last_report = report
+                self._before_delete = before
                 self.undo_btn.setVisible(True)
-            else:
-                self.summary_label.setText(
-                    f"Deleted {result.processed}, failed {result.failed} — "
-                    f"freed {humanize.naturalsize(result.total_bytes)}."
-                )
-                self.undo_btn.setVisible(False)
             self._shell.set_status("Done")
             self._finish_worker(self.signals.delete_finished)
 
         self._start_worker(job, on_done, drive_progress=True)
 
     def _on_undo(self) -> None:
-        if self._last_operation_id is None or self._last_directory is None:
+        report = self._last_report
+        if report is None or self._worker is not None:
             return
-        op_id = self._last_operation_id
-        directory = self._last_directory
-        logger.info("Undoing trash operation %s…", op_id)
+        logger.info("Undoing the last deletion…")
         self._shell.set_status("Undoing…")
 
-        def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
-            undo_report = trash.undo(directory, op_id, reporter=rep)
-            return OperationResult(
-                processed=undo_report.restored,
-                failed=undo_report.failed,
-                skipped=undo_report.already_restored,
-            )
+        def job(rep: QtProgressReporter, _cancel: CancelToken) -> OperationResult:
+            undone = remove.undo(report, reporter=rep)
+            return OperationResult(processed=undone.restored, failed=undone.failed)
 
         def on_done(result: object) -> None:
             assert isinstance(result, OperationResult)
+            self._show([c for c in self._before_delete if self.path_of(c).is_file()])
             self.summary_label.setText(
-                f"Restored {result.processed} file(s), {result.failed} failed."
+                f"Restored {result.processed:,} file(s)"
+                + (f", {result.failed:,} failed." if result.failed else ".")
             )
-            logger.info("Undo complete: %d restored, %d failed.", result.processed, result.failed)
             self.undo_btn.setVisible(False)
-            self._last_operation_id = None
-            self._last_directory = None
+            self._last_report = None
             self._shell.set_status("Done")
             self._finish_worker(self.signals.delete_finished)
 
         self._start_worker(job, on_done, drive_progress=False)
 
     # --- Worker lifecycle -----------------------------------------------------------------
+
+    def _set_running(self, running: bool) -> None:
+        for button in (self.scan_btn, self.keep_all_btn, self.keep_none_btn, self.undo_btn):
+            button.setEnabled(not running)
+        self.tiles.setEnabled(not running)
+        self.cancel_btn.setEnabled(running)
+        self._update_delete_button()
 
     def _start_worker(
         self,
@@ -349,10 +443,8 @@ class _CleanSection(Generic[T]):
         *,
         drive_progress: bool,
     ) -> None:
-        reporter = QtProgressReporter()
-        worker = Worker(job, reporter)
+        worker = Worker(job, QtProgressReporter())
         self._worker = worker
-
         worker.deliver_to(
             self.widget,
             on_done,
@@ -360,7 +452,6 @@ class _CleanSection(Generic[T]):
             on_started=self._on_started if drive_progress else None,
             on_progress=self._on_progress if drive_progress else None,
         )
-
         self._set_running(True)
         worker.start()
 
@@ -391,34 +482,26 @@ class _CleanSection(Generic[T]):
             self._worker.cancel()
 
 
-# --- Concrete sections ----------------------------------------------------------------
-#
-# Duplicates (prompt 06) has its own, much richer sub-section — see
-# ``gui/views/duplicates.py``'s ``DuplicatesReviewSection`` — since a duplicate group needs
-# thumbnails and a per-member keeper decision rather than a single preview-table row.
-
-
 class _BlurrySection(_CleanSection[clean.BlurCandidate]):
-    noun = "blurry image(s)"
+    noun = "blurry photos"
+    explanation = (
+        "Lists the photos with the least detail, the blurriest first. A sharp photo of a plain "
+        "wall or the sky can be among them, so look before you delete."
+    )
 
-    def build_options(self) -> QWidget | None:
-        from PySide6.QtWidgets import QDoubleSpinBox, QGroupBox, QHBoxLayout, QLabel
-
-        box = QGroupBox("Options")
-        layout = QHBoxLayout(box)
+    def build_options(self) -> QHBoxLayout | None:
+        layout = QHBoxLayout()
         self.threshold_spin = QDoubleSpinBox()
         self.threshold_spin.setRange(0.0, 100000.0)
         self.threshold_spin.setValue(self._store.get_float(SettingsKey.BLUR_THRESHOLD))
-        layout.addWidget(QLabel("Blur threshold:"))
+        self.threshold_spin.setToolTip("A higher number finds more photos")
+        layout.addWidget(QLabel("Blurry below a sharpness of:"))
         layout.addWidget(self.threshold_spin)
         layout.addStretch(1)
-        return box
+        return layout
 
     def read_options(self) -> None:
         self._threshold = self.threshold_spin.value()
-
-    def columns(self) -> Sequence[str]:
-        return ("Path", "Score", "Size")
 
     def scan(
         self, directory: Path, reporter: QtProgressReporter, cancel: CancelToken
@@ -427,38 +510,30 @@ class _BlurrySection(_CleanSection[clean.BlurCandidate]):
             directory, threshold=self._threshold, reporter=reporter, is_cancelled=cancel
         )
 
-    def row_for(self, candidate: clean.BlurCandidate) -> Sequence[str]:
-        return (str(candidate.path), f"{candidate.score:.1f}", humanize.naturalsize(candidate.size))
+    def path_of(self, candidate: clean.BlurCandidate) -> Path:
+        return candidate.path
 
-    def delete(
-        self, directory: Path, candidates: list[clean.BlurCandidate], reporter: QtProgressReporter
-    ) -> OperationResult:
-        return clean.clean_blurry_images(
-            directory, candidates=candidates, delete=True, reporter=reporter
-        )
+    def describe(self, candidate: clean.BlurCandidate) -> str:
+        return f"Sharpness {candidate.score:.0f}"
 
 
 class _SmallSection(_CleanSection[clean.SmallCandidate]):
-    noun = "small image(s)"
+    noun = "small images"
+    explanation = "Lists tiny images, such as stickers, icons and previews from chats."
 
-    def build_options(self) -> QWidget | None:
-        from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QSpinBox
-
-        box = QGroupBox("Options")
-        layout = QHBoxLayout(box)
+    def build_options(self) -> QHBoxLayout | None:
+        layout = QHBoxLayout()
         self.dimension_spin = QSpinBox()
         self.dimension_spin.setRange(1, 100000)
+        self.dimension_spin.setSuffix(" pixels")
         self.dimension_spin.setValue(self._store.get_int(SettingsKey.SMALL_DIMENSION))
-        layout.addWidget(QLabel("Max dimension:"))
+        layout.addWidget(QLabel("Width and height are up to:"))
         layout.addWidget(self.dimension_spin)
         layout.addStretch(1)
-        return box
+        return layout
 
     def read_options(self) -> None:
         self._max_dimension = self.dimension_spin.value()
-
-    def columns(self) -> Sequence[str]:
-        return ("Path", "Dimensions", "Size")
 
     def scan(
         self, directory: Path, reporter: QtProgressReporter, cancel: CancelToken
@@ -467,48 +542,45 @@ class _SmallSection(_CleanSection[clean.SmallCandidate]):
             directory, max_dimension=self._max_dimension, reporter=reporter, is_cancelled=cancel
         )
 
-    def row_for(self, candidate: clean.SmallCandidate) -> Sequence[str]:
-        w, h = candidate.dimensions
-        return (str(candidate.path), f"{w}x{h}", humanize.naturalsize(candidate.size))
+    def path_of(self, candidate: clean.SmallCandidate) -> Path:
+        return candidate.path
 
-    def delete(
-        self, directory: Path, candidates: list[clean.SmallCandidate], reporter: QtProgressReporter
-    ) -> OperationResult:
-        return clean.clean_small_images(
-            directory, candidates=candidates, delete=True, reporter=reporter
-        )
+    def describe(self, candidate: clean.SmallCandidate) -> str:
+        return f"{candidate.dimensions[0]}x{candidate.dimensions[1]}"
 
 
 class _PairsSection(_CleanSection[clean.PairCandidate]):
-    noun = "redundant JPG(s)"
-
-    def columns(self) -> Sequence[str]:
-        return ("JPG (delete)", "RAW (keep)", "Size")
+    noun = "JPGs with a RAW"
+    explanation = (
+        "Lists the JPGs that your camera saved next to a RAW file (DNG) of the same photo. Only "
+        "the JPG can be deleted here; the RAW stays."
+    )
 
     def scan(
         self, directory: Path, reporter: QtProgressReporter, cancel: CancelToken
     ) -> list[clean.PairCandidate]:
         return clean.find_dng_jpg_pairs(directory, reporter=reporter, is_cancelled=cancel)
 
-    def row_for(self, candidate: clean.PairCandidate) -> Sequence[str]:
-        return (str(candidate.jpg), candidate.raw.name, humanize.naturalsize(candidate.size))
+    def path_of(self, candidate: clean.PairCandidate) -> Path:
+        return candidate.jpg
+
+    def describe(self, candidate: clean.PairCandidate) -> str:
+        return f"{candidate.raw.name} stays"
 
     def delete(
-        self, directory: Path, candidates: list[clean.PairCandidate], reporter: QtProgressReporter
-    ) -> OperationResult:
-        return clean.clean_dng_jpg_pairs(
-            directory, candidates=candidates, delete=True, reporter=reporter
-        )
+        self,
+        root: Path,
+        chosen: Sequence[clean.PairCandidate],
+        other: Path | None,
+        reporter: QtProgressReporter,
+    ) -> remove.RemoveReport:
+        return clean.delete_pairs(root, chosen, other_root=other, reporter=reporter)
 
 
 class CleanView:
-    """The Clean screen: a tab widget of the four cleaner sub-sections."""
+    """The Clean screen: one tab for each kind of thing to look for."""
 
     def __init__(self, shell: MainWindow, store: SettingsStore) -> None:
-        from PySide6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
-
-        from photorganizer.gui.widgets import make_header
-
         self._shell = shell
         self._store = store
 
@@ -525,8 +597,8 @@ class CleanView:
         layout.addWidget(
             make_header(
                 "Clean",
-                "Find and remove clutter: duplicates, blurry shots, tiny images, and "
-                "JPGs that shadow a RAW file. Scan is always a safe preview.",
+                "Find what you don't need: duplicates, near-identical and blurry photos, tiny "
+                "images, and JPGs that you also have as RAW. Searching never deletes anything.",
             )
         )
         self.tabs = QTabWidget()
@@ -534,5 +606,11 @@ class CleanView:
         self.tabs.addTab(self.similar.widget, "Similar photos")
         self.tabs.addTab(self.blurry.widget, "Blurry")
         self.tabs.addTab(self.small.widget, "Small images")
-        self.tabs.addTab(self.pairs.widget, "DNG+JPG pairs")
+        self.tabs.addTab(self.pairs.widget, "JPG + RAW")
         layout.addWidget(self.tabs)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+    def _on_tab_changed(self, _index: int) -> None:
+        """The choice to delete from both drives is one for all tabs."""
+        for section in (self.duplicates, self.similar, self.blurry, self.small, self.pairs):
+            section.other.update()

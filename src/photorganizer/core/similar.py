@@ -395,7 +395,7 @@ def delete_reviewed(
 
     A group is left alone if none of the files to keep is there any more.
     """
-    doomed: list[Path] = []
+    doomed: dict[Path, list[Path]] = {}
     for group, selection in zip(groups, selections, strict=True):
         going = selection.to_delete(group)
         kept = [m for i, m in enumerate(group.members) if i in selection.kept]
@@ -408,5 +408,7 @@ def delete_reviewed(
                 f"({kept[0].path.name if kept else 'none'})",
             )
             continue
-        doomed += [m.path for m in going]
-    return remove.delete_selected(root, doomed, other_root=other_root, reporter=reporter)
+        doomed.update({m.path: [k.path for k in kept] for m in going})
+    return remove.delete_selected(
+        root, list(doomed), other_root=other_root, kept=doomed, reporter=reporter
+    )

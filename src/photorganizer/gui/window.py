@@ -24,6 +24,8 @@ class AppWindow(QMainWindow):
         super().__init__()
         #: Replaceable confirm hook: returns True to stop the running job and close.
         self.confirm_close: Callable[[], bool] = self._confirm_close_dialog
+        #: Called when the window really closes, to save where it is.
+        self.about_to_close: Callable[[], None] = lambda: None
         self._closing = False
         self._close_timer = QTimer(self)
         self._close_timer.setInterval(_POLL_MS)
@@ -33,6 +35,7 @@ class AppWindow(QMainWindow):
         jobs = running_workers()
         if not jobs:
             self._close_timer.stop()
+            self.about_to_close()
             super().closeEvent(event)
             return
         event.ignore()

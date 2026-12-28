@@ -16,44 +16,64 @@ paths derived from one user-chosen file.
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import humanize
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QColor, QPainter
+from PySide6.QtWidgets import QStyledItemDelegate
 
 from photorganizer.core import index as index_module
 from photorganizer.core import stats as stats_core
 from photorganizer.core.stats import Inventory, LibraryReport
 from photorganizer.core.templates import DEFAULT_TEMPLATE
 from photorganizer.events import NULL_REPORTER, log_and_report
-from photorganizer.gui.views.settings import SettingsKey, SettingsStore
+from photorganizer.gui.theme import ACCENT
+from photorganizer.gui.views.settings import SettingsKey, SettingsStore, follow_library
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import OperationResult
 
 if TYPE_CHECKING:
-    from PySide6.QtWidgets import QGroupBox, QLabel
+    from PySide6.QtCore import QModelIndex, QPersistentModelIndex
+    from PySide6.QtWidgets import QGroupBox, QLabel, QStyleOptionViewItem
 
     from photorganizer.gui.app import MainWindow
 
 logger = logging.getLogger(__name__)
 
 _YEAR_COLUMNS = ("Year", "Files", "Size", "")
-_BAR_WIDTH = 30
-_BAR_CHAR = "█"  # █
+#: How much of the bar of a year is filled, from 0 to 1.
+_SHARE_ROLE = int(Qt.ItemDataRole.UserRole)
 
 #: One health finding: display text, an optional action button label, and its callback.
 _HealthFlag = tuple[str, "str | None", "Callable[[], None] | None"]
 
 
-def _bar(count: int, maximum: int) -> str:
-    """A proportional bar of block characters — no charting dependency required."""
-    if maximum <= 0 or count <= 0:
-        return ""
-    filled = max(1, round((count / maximum) * _BAR_WIDTH))
-    return _BAR_CHAR * filled
+class _BarDelegate(QStyledItemDelegate):
+    """Draws a bar as long as the cell's share of the largest year."""
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex | QPersistentModelIndex,
+    ) -> None:
+        super().paint(painter, option, index)
+        share = float(index.data(_SHARE_ROLE) or 0)
+        if share <= 0:
+            return
+        room = option.rect.adjusted(6, 8, -12, -8)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(ACCENT))
+        room.setWidth(max(4, round(room.width() * share)))
+        painter.drawRoundedRect(room, 4, 4)
+        painter.restore()
 
 
 class _DashboardSignals(QObject):
@@ -71,7 +91,6 @@ class DashboardView:
             QAbstractItemView,
             QGroupBox,
             QHBoxLayout,
-            QHeaderView,
             QLabel,
             QLineEdit,
             QPushButton,
@@ -80,7 +99,7 @@ class DashboardView:
             QWidget,
         )
 
-        from photorganizer.gui.widgets import make_header, mark_variant, polish_table
+        from photorganizer.gui.widgets import fit_columns, make_header, mark_variant, polish_table
 
         self._shell = shell
         self._store = store
@@ -101,16 +120,18 @@ class DashboardView:
         root.addWidget(
             make_header(
                 "Dashboard",
-                "What's in your library, and is it healthy? Counts and sizes by year and "
-                "type, plus structure/date/storage health and a duplicate estimate.",
+                "What is in your library, and is everything in order? Nothing is changed here.",
             )
         )
 
         # --- Library picker ----------------------------------------------------------------
         picker_box = QGroupBox("Library")
         picker_layout = QHBoxLayout(picker_box)
-        self.root_edit = QLineEdit(store.get_str(SettingsKey.LAST_DASHBOARD_ROOT))
-        self.root_edit.setPlaceholderText("Library root folder")
+        self.root_edit = QLineEdit()
+        self.root_edit.setPlaceholderText("The folder with your photos")
+        find = functools.partial(store.library, SettingsKey.LAST_DASHBOARD_ROOT)
+        follow_library(shell, "Dashboard", self.root_edit, find)
+        shell.when_shown("Dashboard", self._refresh_if_new)
         browse_btn = QPushButton("Browse…")
         browse_btn.clicked.connect(self._on_browse)
         self.refresh_btn = QPushButton("Refresh")
@@ -126,7 +147,7 @@ class DashboardView:
         picker_layout.addWidget(self.cancel_btn)
         root.addWidget(picker_box)
 
-        self.source_label = QLabel("No report yet — choose a library and press Refresh.")
+        self.source_label = QLabel("Choose the folder with your photos, then press Refresh.")
         self.source_label.setWordWrap(True)
         root.addWidget(self.source_label)
 
@@ -136,8 +157,8 @@ class DashboardView:
         for key, caption in (
             ("files", "Files"),
             ("size", "Size"),
-            ("years", "Years spanned"),
-            ("health", "Health flags"),
+            ("years", "Years"),
+            ("health", "Things to look at"),
         ):
             box, value_label = self._make_tile(caption)
             self._tile_values[key] = value_label
@@ -150,18 +171,19 @@ class DashboardView:
         self.year_table = QTableWidget(0, len(_YEAR_COLUMNS))
         self.year_table.setHorizontalHeaderLabels(list(_YEAR_COLUMNS))
         self.year_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        header = self.year_table.horizontalHeader()
-        if header is not None:
-            header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-            header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         polish_table(self.year_table)
+        fit_columns(self.year_table, 3)
+        self.year_table.setItemDelegateForColumn(3, _BarDelegate(self.year_table))
+        self.year_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.year_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._fit_year_table()
         year_layout.addWidget(self.year_table)
-        root.addWidget(year_box, 1)
+        root.addWidget(year_box)
 
         # --- Health ----------------------------------------------------------------------------
-        health_box = QGroupBox("Health")
+        health_box = QGroupBox("Things to look at")
         self.health_layout = QVBoxLayout(health_box)
-        self._health_placeholder = QLabel("Refresh to see health findings.")
+        self._health_placeholder = QLabel("Press Refresh to see them.")
         self.health_layout.addWidget(self._health_placeholder)
         root.addWidget(health_box)
 
@@ -173,6 +195,7 @@ class DashboardView:
         export_row.addWidget(self.export_btn)
         export_row.addStretch(1)
         root.addLayout(export_row)
+        root.addStretch(1)
 
     # --- small helpers --------------------------------------------------------------------
 
@@ -214,12 +237,27 @@ class DashboardView:
 
     # --- Refresh ----------------------------------------------------------------------------
 
+    def _refresh_if_new(self) -> None:
+        """Show the report by itself when the user comes to this page, but only once.
+
+        Not without an index: then every photo would be opened to find its date.
+        """
+        folder = self.root_edit.text().strip()
+        idle = self._report is None and self._worker is None
+        if idle and folder and index_module.index_exists(Path(folder)):
+            self._refresh(quiet=True)
+
     def _on_refresh(self) -> None:
+        self._refresh(quiet=False)
+
+    def _refresh(self, *, quiet: bool) -> None:
+        """Make the report. ``quiet`` leaves the status and progress bar to other jobs."""
         root_path = self._root()
         if root_path is None:
             return
         logger.info("Computing library stats for %s…", root_path)
-        self._shell.set_status("Computing stats…")
+        if not quiet:
+            self._shell.set_status("Counting your photos…")
         template = self._store.get_str(SettingsKey.ORGANIZE_TEMPLATE) or DEFAULT_TEMPLATE
         captured: list[LibraryReport] = []
 
@@ -234,23 +272,20 @@ class DashboardView:
             if captured:
                 self._show_report(captured[0])
             logger.info("Stats refresh complete.")
-            self._shell.set_status("Done")
+            if not quiet:
+                self._shell.set_status("Done")
             self._finish_worker()
             self.signals.job_finished.emit()
 
-        self._start_worker(job, on_done, drive_progress=True)
+        self._start_worker(job, on_done, drive_progress=not quiet, background=quiet)
 
     def _show_report(self, report: LibraryReport) -> None:
         self._report = report
         inv = report.inventory
 
-        source_note = "content index" if report.source == "index" else "live scan"
-        if not report.complete:
-            source_note += " (incomplete — cancelled)"
-        self.source_label.setText(
-            f"Source: {source_note}. Generated "
-            f"{report.generated_at.astimezone().strftime('%Y-%m-%d %H:%M:%S')}."
-        )
+        when = report.generated_at.astimezone().strftime("%Y-%m-%d %H:%M")
+        stopped = "" if report.complete else " Stopped before the end, so this is not everything."
+        self.source_label.setText(f"As of {when}.{stopped}")
 
         self._tile_values["files"].setText(f"{inv.total_files:,}")
         self._tile_values["size"].setText(humanize.naturalsize(inv.total_bytes))
@@ -273,7 +308,16 @@ class DashboardView:
             self.year_table.setItem(row, 0, QTableWidgetItem(str(y.year)))
             self.year_table.setItem(row, 1, QTableWidgetItem(f"{y.count:,}"))
             self.year_table.setItem(row, 2, QTableWidgetItem(humanize.naturalsize(y.bytes)))
-            self.year_table.setItem(row, 3, QTableWidgetItem(_bar(y.count, maximum)))
+            bar = QTableWidgetItem()
+            bar.setData(_SHARE_ROLE, y.count / maximum if maximum else 0.0)
+            self.year_table.setItem(row, 3, bar)
+        self._fit_year_table()
+
+    def _fit_year_table(self) -> None:
+        """Show all years; the page scrolls, not the table."""
+        table = self.year_table
+        rows = sum(table.rowHeight(row) for row in range(table.rowCount()))
+        table.setFixedHeight(table.horizontalHeader().sizeHint().height() + rows + 6)
 
     # --- Health section -----------------------------------------------------------------------
 
@@ -297,7 +341,7 @@ class DashboardView:
         if structure.foreign_count:
             flags.append(
                 (
-                    f"{structure.foreign_count:,} unsupported/foreign file(s) in the tree "
+                    f"{structure.foreign_count:,} file(s) that are not photos or videos "
                     f"({humanize.naturalsize(structure.foreign_bytes)})",
                     None,
                     None,
@@ -306,8 +350,8 @@ class DashboardView:
         if dates.low_confidence_count:
             flags.append(
                 (
-                    f"{dates.low_confidence_count:,} file(s) with filesystem-only "
-                    "(low-confidence) dates",
+                    f"{dates.low_confidence_count:,} file(s) with an uncertain date: "
+                    "they carry none of their own",
                     "Review in Organize",
                     self.open_organize,
                 )
@@ -315,7 +359,7 @@ class DashboardView:
         if dates.suspicious_count:
             flags.append(
                 (
-                    f"{dates.suspicious_count:,} file(s) with suspicious dates "
+                    f"{dates.suspicious_count:,} file(s) with an unlikely date "
                     "(before 1990, or in the future)",
                     None,
                     None,
@@ -324,7 +368,7 @@ class DashboardView:
         if dates.unresolved_count:
             flags.append(
                 (
-                    f"{dates.unresolved_count:,} indexed file(s) have no cached date yet",
+                    f"{dates.unresolved_count:,} file(s) whose date was not looked up yet",
                     "Update index",
                     self._on_update_index,
                 )
@@ -333,30 +377,32 @@ class DashboardView:
         if not storage.index_present:
             flags.append(
                 (
-                    "No content index for this library — stats use a slower live scan and "
-                    "no duplicate estimate is available.",
-                    "Build index",
+                    "The app has not read these files yet, so it can't tell which ones are "
+                    "duplicates or damaged.",
+                    "Read them now",
                     self._on_update_index,
                 )
             )
         elif storage.index_stale:
             flags.append(
                 (
-                    f"Index is stale — {storage.pending_files:,} file(s) pending.",
-                    "Update index",
+                    f"{storage.pending_files:,} file(s) are new or changed since the last look.",
+                    "Read them now",
                     self._on_update_index,
                 )
             )
 
         if storage.index_present:
             if storage.last_verify is None:
-                flags.append(("Never verified for bitrot.", "Run Verify", self._on_run_verify))
+                flags.append(
+                    ("The files were never checked for damage.", "Check now", self._on_run_verify)
+                )
             elif storage.stale_verify_count:
                 flags.append(
                     (
-                        f"{storage.stale_verify_count:,} file(s) not verified in over "
-                        f"{storage.stale_verify_days} day(s).",
-                        "Run Verify",
+                        f"{storage.stale_verify_count:,} file(s) were not checked for damage "
+                        f"in over {storage.stale_verify_days} days.",
+                        "Check now",
                         self._on_run_verify,
                     )
                 )
@@ -364,9 +410,9 @@ class DashboardView:
         if duplicates.available and duplicates.group_count:
             flags.append(
                 (
-                    f"Duplicates: ~{humanize.naturalsize(duplicates.reclaimable_bytes)} "
-                    f"reclaimable across {duplicates.group_count:,} group(s)",
-                    "Open Duplicate review",
+                    f"Duplicates: about {humanize.naturalsize(duplicates.reclaimable_bytes)} "
+                    f"could be freed, in {duplicates.group_count:,} group(s)",
+                    "Look at duplicates",
                     self.open_duplicates,
                 )
             )
@@ -383,7 +429,7 @@ class DashboardView:
                 w.deleteLater()
 
         if not flags:
-            self.health_layout.addWidget(QLabel("No health issues found."))
+            self.health_layout.addWidget(QLabel("✓ Everything is in order."))
             return
 
         for text, action_label, callback in flags:
@@ -484,9 +530,10 @@ class DashboardView:
         on_done: Callable[[object], None],
         *,
         drive_progress: bool = False,
+        background: bool = False,
     ) -> None:
         reporter = QtProgressReporter()
-        worker = Worker(job, reporter)
+        worker = Worker(job, reporter, background=background)
         self._worker = worker
         worker.deliver_to(
             self.widget,
@@ -517,8 +564,9 @@ class DashboardView:
     def _finish_worker(self) -> None:
         if self._worker is not None and self._worker.is_cancelled():
             self._shell.set_status("Cancelled")
+        if self._worker is not None and not self._worker.background:
+            self._shell.clear_progress()
         self._worker = None
-        self._shell.clear_progress()
         self._set_running(False)
 
     def _on_cancel(self) -> None:

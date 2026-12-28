@@ -16,6 +16,7 @@ keys survive an older build reading/writing the same file.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -39,6 +40,8 @@ _T = TypeVar("_T")
 _TEMPLATE_EXAMPLE_DATE = datetime(2023, 7, 4, 10, 30, 0)
 
 if TYPE_CHECKING:
+    from PySide6.QtWidgets import QLineEdit
+
     from photorganizer.gui.app import MainWindow
 
 logger = logging.getLogger(__name__)
@@ -83,6 +86,8 @@ class SettingsKey:
     GALLERY_CACHE_MAX_MB: Final = "gallery_cache_max_mb"
     GALLERY_OTHER_ROOT: Final = "gallery_other_root"
     GALLERY_DELETE_ON_BOTH: Final = "gallery_delete_on_both"
+    WINDOW_GEOMETRY: Final = "window_geometry"
+    SHOW_LOG: Final = "show_log"
 
 
 _DEFAULTS: dict[str, Any] = {
@@ -120,6 +125,8 @@ _DEFAULTS: dict[str, Any] = {
     SettingsKey.GALLERY_CACHE_MAX_MB: thumbnails.DEFAULT_MAX_CACHE_BYTES // (1024 * 1024),
     SettingsKey.GALLERY_OTHER_ROOT: "",
     SettingsKey.GALLERY_DELETE_ON_BOTH: True,
+    SettingsKey.WINDOW_GEOMETRY: "",
+    SettingsKey.SHOW_LOG: False,
 }
 
 #: Log-level names offered by the Settings selector, mapped to ``logging`` levels.
@@ -197,6 +204,17 @@ class SettingsStore:
         value = self.get(key, [])
         return [str(v) for v in value] if isinstance(value, list) else []
 
+    def library(self, key: str) -> str:
+        """The folder saved for ``key``, or else the library on drive A.
+
+        A page that was never used, or whose folder is gone because the drive has another name now,
+        then starts with the right folder.
+        """
+        saved, main = self.get_str(key), self.get_str(SettingsKey.LAST_SYNC_ROOT_A)
+        if saved and (Path(saved).is_dir() or not Path(main).is_dir()):
+            return saved
+        return main
+
     def synced_partner(self, root: str) -> str:
         """The folder on the other drive that ``root`` was last synced with, or ``""``."""
         a, b = (
@@ -224,6 +242,23 @@ class SettingsStore:
             logger.warning("Could not write settings %s: %s", self.path, exc)
 
 
+def follow_library(
+    shell: MainWindow, section: str, edit: QLineEdit, find: Callable[[], str]
+) -> None:
+    """Fill ``edit`` with the folder that ``find`` knows, now and when ``section`` is opened.
+
+    A folder that is there stays: only an empty field, or a folder that is gone, is replaced.
+    """
+
+    def update() -> None:
+        now, found = edit.text().strip(), find()
+        if found and found != now and not (now and Path(now).is_dir()):
+            edit.setText(found)
+
+    update()
+    shell.when_shown(section, update)
+
+
 class SettingsView:
     """The Settings screen. Build it, then read :attr:`widget` to mount it in the shell."""
 
@@ -236,7 +271,6 @@ class SettingsView:
             QFormLayout,
             QGroupBox,
             QHBoxLayout,
-            QHeaderView,
             QLabel,
             QLineEdit,
             QPushButton,
@@ -246,7 +280,13 @@ class SettingsView:
             QWidget,
         )
 
-        from photorganizer.gui.widgets import make_header, mark_variant, polish_table
+        from photorganizer.gui.widgets import (
+            fit_columns,
+            make_header,
+            mark_variant,
+            polish_table,
+            say_when_empty,
+        )
 
         self._shell = shell
         self._store = store
@@ -262,8 +302,8 @@ class SettingsView:
         root.addWidget(
             make_header(
                 "Settings",
-                "Defaults for the other views. Theme and log level apply immediately; "
-                "the rest take effect after Save.",
+                "What the other pages start with. Press Save at the end of the page to keep your "
+                "changes. Theme and log level change right away.",
             )
         )
 
@@ -274,22 +314,23 @@ class SettingsView:
         for value in ("skip", "rename", "replace"):
             self.duplicate_combo.addItem(value.capitalize(), value)
         self._select_data(self.duplicate_combo, store.get_str(SettingsKey.DUPLICATE_POLICY))
-        form.addRow("Duplicate policy:", self.duplicate_combo)
+        form.addRow("If a file exists already:", self.duplicate_combo)
 
         self.blur_spin = QDoubleSpinBox()
         self.blur_spin.setRange(0.0, 100000.0)
         self.blur_spin.setValue(store.get_float(SettingsKey.BLUR_THRESHOLD))
-        form.addRow("Blur threshold:", self.blur_spin)
+        form.addRow("Blurry below a sharpness of:", self.blur_spin)
 
         self.small_spin = QSpinBox()
         self.small_spin.setRange(1, 100000)
+        self.small_spin.setSuffix(" pixels")
         self.small_spin.setValue(store.get_int(SettingsKey.SMALL_DIMENSION))
-        form.addRow("Small max-dimension:", self.small_spin)
+        form.addRow("Small images are up to:", self.small_spin)
 
         self.quality_spin = QSpinBox()
         self.quality_spin.setRange(1, 100)
         self.quality_spin.setValue(store.get_int(SettingsKey.QUALITY))
-        form.addRow("Convert quality:", self.quality_spin)
+        form.addRow("JPG quality of converted photos:", self.quality_spin)
 
         root.addWidget(defaults_box)
 
@@ -352,7 +393,7 @@ class SettingsView:
 
         trash_root_row = QHBoxLayout()
         self.trash_root_edit = QLineEdit(store.get_str(SettingsKey.LAST_TRASH_ROOT))
-        self.trash_root_edit.setPlaceholderText("Library folder to inspect")
+        self.trash_root_edit.setPlaceholderText("Choose a library folder to see its trash")
         trash_browse = QPushButton("Browse…")
         trash_browse.clicked.connect(self._on_trash_browse)
         trash_refresh = QPushButton("Refresh")
@@ -369,6 +410,13 @@ class SettingsView:
         self.trash_retention_spin.setSuffix(" day(s)")
         self.trash_retention_spin.setValue(store.get_int(SettingsKey.TRASH_RETENTION_DAYS))
         trash_form.addRow("Keep trash for:", self.trash_retention_spin)
+        trash_note = QLabel(
+            "Each time the app starts, it deletes older trash in the folder above for good. "
+            "Without a folder it deletes nothing by itself."
+        )
+        trash_note.setObjectName("viewSubtitle")
+        trash_note.setWordWrap(True)
+        trash_form.addRow(trash_note)
         trash_layout.addLayout(trash_form)
 
         self.trash_table = QTableWidget(0, 6)
@@ -377,10 +425,10 @@ class SettingsView:
         )
         self.trash_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.trash_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        header = self.trash_table.horizontalHeader()
-        if header is not None:
-            header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         polish_table(self.trash_table)
+        fit_columns(self.trash_table, 0)
+        self.trash_table.setMinimumHeight(180)
+        say_when_empty(self.trash_table, "No trash to show.")
         trash_layout.addWidget(self.trash_table)
 
         self.trash_size_label = QLabel("")
@@ -388,12 +436,14 @@ class SettingsView:
 
         root.addWidget(trash_box)
 
-        cache_box = QGroupBox("Gallery thumbnail cache")
+        cache_box = QGroupBox("Small pictures for the Gallery")
         cache_layout = QVBoxLayout(cache_box)
 
         cache_root_row = QHBoxLayout()
         self.cache_root_edit = QLineEdit(store.get_str(SettingsKey.LAST_GALLERY_ROOT))
-        self.cache_root_edit.setPlaceholderText("Library folder to inspect")
+        self.cache_root_edit.setPlaceholderText("Your library folder")
+        find = functools.partial(store.library, SettingsKey.LAST_GALLERY_ROOT)
+        follow_library(shell, "Settings", self.cache_root_edit, find)
         cache_browse = QPushButton("Browse…")
         cache_browse.clicked.connect(self._on_cache_browse)
         cache_refresh = QPushButton("Refresh")
@@ -409,14 +459,14 @@ class SettingsView:
         self.cache_max_spin.setRange(16, 1_000_000)
         self.cache_max_spin.setSuffix(" MB")
         self.cache_max_spin.setValue(store.get_int(SettingsKey.GALLERY_CACHE_MAX_MB))
-        cache_form.addRow("Max cache size:", self.cache_max_spin)
+        cache_form.addRow("Use at most:", self.cache_max_spin)
         cache_layout.addLayout(cache_form)
 
         self.cache_size_label = QLabel("")
         cache_layout.addWidget(self.cache_size_label)
 
         evict_row = QHBoxLayout()
-        evict_btn = QPushButton("Evict now")
+        evict_btn = QPushButton("Delete what is over the limit now")
         evict_btn.clicked.connect(self._on_evict_cache)
         evict_row.addWidget(evict_btn)
         evict_row.addStretch(1)
@@ -575,14 +625,16 @@ class SettingsView:
     def _refresh_cache_size(self) -> None:
         root = self._cache_root()
         if root is None:
-            self.cache_size_label.setText("Select a folder to see its thumbnail cache size.")
+            self.cache_size_label.setText(
+                "Choose a folder to see how much space its small pictures take."
+            )
             return
         self._cache_request += 1
         request = self._cache_request
 
         def show(size: int) -> None:
             if request == self._cache_request:
-                self.cache_size_label.setText(f"Thumbnail cache size: {humanize.naturalsize(size)}")
+                self.cache_size_label.setText(f"They take {humanize.naturalsize(size)} now.")
 
         self._in_background(lambda: thumbnails.cache_size(root), show)
 
@@ -605,8 +657,8 @@ class SettingsView:
                 report.scanned_bytes,
             )
             self.status_label.setText(
-                f"Evicted {report.evicted_files} thumbnail(s), "
-                f"freed {humanize.naturalsize(report.evicted_bytes)}."
+                f"Deleted {report.evicted_files:,} small picture(s), "
+                f"{humanize.naturalsize(report.evicted_bytes)} freed."
             )
             self._refresh_cache_size()
 
@@ -638,7 +690,7 @@ class SettingsView:
     def _on_theme_changed(self) -> None:
         from PySide6.QtWidgets import QApplication
 
-        from photorganizer.gui.app import apply_theme
+        from photorganizer.gui.theme import apply_theme
 
         theme = self.theme_combo.currentText()
         app = QApplication.instance()

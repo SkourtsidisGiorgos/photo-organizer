@@ -176,3 +176,48 @@ def test_undo_reports_a_drive_that_is_gone(drives: tuple[Path, Path], tmp_path: 
 
     assert (restored.restored, restored.failed) == (2, 2)
     assert len(_chats(a)) == 5
+
+
+def _keep_first(a: Path) -> tuple[Path, Path, dict[Path, list[Path]]]:
+    kept, gone = _chats(a)[:2]
+    return kept, gone, {gone: [kept]}
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_a_file_goes_on_the_other_drive_if_the_kept_one_is_there(
+    drives: tuple[Path, Path], indexed: bool
+) -> None:
+    a, b = drives
+    if indexed:
+        index.update(a)
+        index.update(b)
+    _kept, gone, favour = _keep_first(a)
+    report = remove.delete_selected(a, [gone], other_root=b, kept=favour)
+    assert report.needed_on_other == []
+    assert gone.name not in _names(a) + _names(b)
+
+
+@pytest.mark.parametrize("change", ["missing", "different"])
+def test_a_file_stays_on_the_other_drive_if_the_kept_one_is_not_there(
+    drives: tuple[Path, Path], change: str
+) -> None:
+    a, b = drives
+    kept, gone, favour = _keep_first(a)
+    there = b / kept.relative_to(a)
+    if change == "missing":
+        there.unlink()
+    else:
+        there.write_bytes(b"something else")
+    report = remove.delete_selected(a, [gone], other_root=b, kept=favour)
+    assert report.needed_on_other == [gone.relative_to(a).as_posix()]
+    assert gone.name not in _names(a)
+    assert gone.name in _names(b)
+    assert "1 kept on the other drive because the one you keep is not there" in report.describe()
+
+
+def test_one_kept_file_on_the_other_drive_is_enough(drives: tuple[Path, Path]) -> None:
+    a, b = drives
+    first, second, gone = _chats(a)[:3]
+    (b / first.relative_to(a)).unlink()
+    remove.delete_selected(a, [gone], other_root=b, kept={gone: [first, second]})
+    assert gone.name not in _names(b)

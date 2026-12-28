@@ -228,6 +228,17 @@ def test_keeps_the_copy_when_the_photo_to_keep_is_gone(
     assert (other / "small.jpg").exists()
 
 
+def test_the_small_copy_stays_on_a_drive_without_the_photo(
+    pair: tuple[Path, Path, SimilarReport],
+) -> None:
+    root, other, found = pair
+    (other / "photo.jpg").unlink()
+    done = similar.delete_reviewed(root, found.groups, [GroupSelection({0})], other_root=other)
+    assert not (root / "small.jpg").exists()
+    assert (other / "small.jpg").exists()
+    assert done.needed_on_other == ["small.jpg"]
+
+
 def test_the_command_only_lists(pair: tuple[Path, Path, SimilarReport]) -> None:
     root, _other, _found = pair
     result = CliRunner().invoke(app, ["similar", str(root)], env={"COLUMNS": "200"})

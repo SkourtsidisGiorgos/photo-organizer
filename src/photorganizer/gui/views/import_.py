@@ -11,6 +11,7 @@ that is not in the library.
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections.abc import Callable
 from pathlib import Path
@@ -30,7 +31,7 @@ from photorganizer.core.importer import (
 )
 from photorganizer.core.scan import describe_types
 from photorganizer.core.templates import DEFAULT_TEMPLATE
-from photorganizer.gui.views.settings import SettingsKey, SettingsStore
+from photorganizer.gui.views.settings import SettingsKey, SettingsStore, follow_library
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import DuplicatePolicy, OperationResult
 
@@ -92,7 +93,13 @@ class ImportView:
         self._plan: ImportPlan | None = None
         self.signals = _ViewSignals()
 
-        from photorganizer.gui.widgets import make_header, mark_variant, polish_table
+        from photorganizer.gui.widgets import (
+            fit_columns,
+            make_header,
+            mark_variant,
+            polish_table,
+            say_when_empty,
+        )
 
         folder_page = QWidget()
         root = QVBoxLayout(folder_page)
@@ -102,9 +109,8 @@ class ImportView:
         root.addWidget(
             make_header(
                 "Import",
-                "Pull new photos and videos from a phone, camera, or SD card. Content "
-                "already in the library is detected by checksum and skipped, no matter "
-                "the filename — the source is only ever read, never modified.",
+                "Copies new photos and videos from a phone, camera, or SD card into your library. "
+                "What you have already is skipped, whatever its name. The source stays as it is.",
             )
         )
 
@@ -126,23 +132,26 @@ class ImportView:
         self.source_edit.setPlaceholderText("Source folder (phone transfer, SD card, downloads)")
         source_browse = QPushButton("Browse…")
         source_browse.clicked.connect(lambda: self._browse(self.source_edit))
-        paths_layout.addLayout(self._labeled_row("Source:", self.source_edit, source_browse))
+        paths_layout.addLayout(self._labeled_row("From:", self.source_edit, source_browse))
 
         self.recent_combo = QComboBox()
         self.recent_combo.addItem("Recent sources…", "")
         for path in store.get_list(SettingsKey.RECENT_IMPORT_SOURCES):
             self.recent_combo.addItem(path, path)
         self.recent_combo.currentIndexChanged.connect(self._on_recent_selected)
+        self.recent_combo.setVisible(self.recent_combo.count() > 1)
         paths_layout.addWidget(self.recent_combo)
 
-        default_library = store.get_str(SettingsKey.LAST_IMPORT_LIBRARY) or store.get_str(
-            SettingsKey.LAST_ORGANIZE_DEST
+        self.library_edit = QLineEdit(
+            store.get_str(SettingsKey.LAST_IMPORT_LIBRARY)
+            or store.get_str(SettingsKey.LAST_ORGANIZE_DEST)
         )
-        self.library_edit = QLineEdit(default_library)
-        self.library_edit.setPlaceholderText("Library root (e.g. the Organize destination)")
+        self.library_edit.setPlaceholderText("The folder with your photos")
+        find = functools.partial(store.library, SettingsKey.LAST_IMPORT_LIBRARY)
+        follow_library(shell, "Import", self.library_edit, find)
         library_browse = QPushButton("Browse…")
         library_browse.clicked.connect(lambda: self._browse(self.library_edit))
-        paths_layout.addLayout(self._labeled_row("Library:", self.library_edit, library_browse))
+        paths_layout.addLayout(self._labeled_row("To library:", self.library_edit, library_browse))
 
         root.addWidget(paths_box)
 
@@ -155,7 +164,7 @@ class ImportView:
             self.duplicate_combo.addItem(label, policy)
         self._select_policy(store.get_str(SettingsKey.IMPORT_DUPLICATE_POLICY))
 
-        options_layout.addWidget(QLabel("Name conflicts:"))
+        options_layout.addWidget(QLabel("If a different file has the same name:"))
         options_layout.addWidget(self.duplicate_combo)
         options_layout.addStretch(1)
         root.addWidget(options_box)
@@ -184,8 +193,10 @@ class ImportView:
         self.table.setHorizontalHeaderLabels(list(_PREVIEW_COLUMNS))
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         polish_table(self.table)
+        fit_columns(self.table, 0, 2)
+        self.table.setMinimumHeight(160)
+        say_when_empty(self.table, "Press Scan to see what is new. Nothing is copied by a scan.")
         root.addWidget(self.table, 1)
 
         # --- Summary + failures --------------------------------------------------------------
@@ -374,11 +385,11 @@ class ImportView:
     def _fill_table(self, items: list[ImportPlanItem]) -> None:
         from PySide6.QtWidgets import QTableWidgetItem
 
+        from photorganizer.gui.widgets import date_note
+
         self.table.setRowCount(len(items))
         for row, item in enumerate(items):
-            taken = item.taken.strftime("%Y-%m-%d %H:%M:%S")
-            if item.date_source in ("filesystem", "now"):
-                taken += " ⚠ low confidence"
+            taken = item.taken.strftime("%Y-%m-%d %H:%M:%S") + date_note(item.date_source)
             dest_text = self._destination_text(item)
             cells = (
                 item.source.name,

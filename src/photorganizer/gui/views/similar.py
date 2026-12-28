@@ -1,8 +1,8 @@
 """The Similar photos tab: pictures that look alike, side by side, to keep the best.
 
-Shares its workings with the Duplicates tab, with three differences. The pictures are large, as
+Shares its workings with the Duplicates tab, with two differences. The pictures are large, as
 looking at them is the whole point. These are different files, so nothing is chosen for deletion
-until the user does it. And what goes is deleted from both drives at once.
+until the user does it.
 """
 
 from __future__ import annotations
@@ -11,34 +11,21 @@ from collections.abc import Callable
 from pathlib import Path
 
 import humanize
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox,
-    QFileDialog,
-    QGridLayout,
     QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QListView,
-    QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPushButton,
     QSplitter,
     QVBoxLayout,
 )
 
-from photorganizer.core import library, remove, similar
-from photorganizer.core import trash as trash_module
+from photorganizer.core import library, similar
 from photorganizer.core.dedupe import GroupSelection, ReviewGroup
 from photorganizer.gui.views.duplicates import DuplicatesReviewSection
-from photorganizer.gui.views.settings import SettingsKey
 from photorganizer.gui.widgets import picture_icon
+from photorganizer.gui.widgets.photo_tiles import PhotoTiles
 from photorganizer.gui.workers import CancelToken, QtProgressReporter
-from photorganizer.models import OperationResult
-
-_PICTURE = QSize(230, 190)
-_TILE = QSize(250, 270)
 
 
 class SimilarReviewSection(DuplicatesReviewSection):
@@ -47,9 +34,9 @@ class SimilarReviewSection(DuplicatesReviewSection):
     _THINGS = "photo(s)"
     _MEMBERS = "photos"
     _NOTHING_CHOSEN = "Delete unticked photos"
+    _DELETE = staticmethod(similar.delete_reviewed)
 
     def _build_layout(self) -> None:
-        self._last_report: remove.RemoveReport | None = None
         self.scan_btn.setText("Find similar photos")
         self.totals_label.setText(
             "Finds small copies, such as those from chats, and photos of one view taken within "
@@ -59,35 +46,11 @@ class SimilarReviewSection(DuplicatesReviewSection):
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(8)
 
-        top = QGridLayout()
-        self.both_check = QCheckBox("Also delete from:")
-        self.both_check.setChecked(self._store.get_bool(SettingsKey.GALLERY_DELETE_ON_BOTH))
-        self.both_check.clicked.connect(
-            lambda on: self._store.set(SettingsKey.GALLERY_DELETE_ON_BOTH, bool(on))
-        )
-        self.other_edit = QLineEdit(self._store.synced_partner(self.dir_edit.text().strip()))
-        self.other_edit.setPlaceholderText("The same library folder on the other drive")
-        self.dir_edit.textChanged.connect(self._on_folder_changed)
-        browse_other = QPushButton("Browse…")
-        browse_other.clicked.connect(self._on_browse_other)
-        top.addWidget(QLabel("Folder:"), 0, 0)
-        top.addWidget(self.dir_edit, 0, 1)
-        top.addWidget(self.browse_btn, 0, 2)
-        top.addWidget(self.scan_btn, 0, 3)
-        top.addWidget(self.both_check, 1, 0)
-        top.addWidget(self.other_edit, 1, 1)
-        top.addWidget(browse_other, 1, 2)
-        top.addWidget(self.cancel_btn, 1, 3)
-        root.addLayout(top)
+        root.addLayout(self.other.rows(self.browse_btn, self.scan_btn, self.cancel_btn))
         root.addWidget(self.totals_label)
 
-        self.tiles = QListWidget()
-        self.tiles.setViewMode(QListView.ViewMode.IconMode)
-        self.tiles.setResizeMode(QListView.ResizeMode.Adjust)
-        self.tiles.setMovement(QListView.Movement.Static)
-        self.tiles.setIconSize(_PICTURE)
-        self.tiles.setGridSize(_TILE)
-        self.tiles.setWordWrap(True)
+        self.tiles = PhotoTiles()
+        self.tiles.setMinimumHeight(290)
         self.tiles.itemChanged.connect(self._on_tile_changed)
         self.tiles.itemDoubleClicked.connect(
             lambda item: self._on_open_requested(self.tiles.row(item))
@@ -112,17 +75,6 @@ class SimilarReviewSection(DuplicatesReviewSection):
         actions.addWidget(self.delete_btn)
         root.addLayout(actions)
         root.addWidget(self.summary_label)
-
-    def _on_folder_changed(self, text: str) -> None:
-        if partner := self._store.synced_partner(text.strip()):
-            self.other_edit.setText(partner)
-
-    def _on_browse_other(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(
-            self.widget, "Select the library folder on the other drive", self.other_edit.text()
-        )
-        if chosen:
-            self.other_edit.setText(chosen)
 
     # --- Choosing ---------------------------------------------------------------------------
 
@@ -195,20 +147,14 @@ class SimilarReviewSection(DuplicatesReviewSection):
             if root is not None and folder.is_relative_to(root):
                 folder = folder.relative_to(root)
             shape = f"{member.dimensions[0]}x{member.dimensions[1]}, " if member.dimensions else ""
-            item = QListWidgetItem(
+            item = self.tiles.add_photo(
+                member.path,
                 f"{'★ ' if row == 0 else ''}{member.path.name}\n"
-                f"{shape}{humanize.naturalsize(member.size)}\n{folder}"
+                f"{shape}{humanize.naturalsize(member.size)}\n{folder}",
+                ticked=row in kept,
             )
-            item.setToolTip(str(member.path))
-            item.setFlags(
-                Qt.ItemFlag.ItemIsEnabled
-                | Qt.ItemFlag.ItemIsSelectable
-                | Qt.ItemFlag.ItemIsUserCheckable
-            )
-            item.setCheckState(Qt.CheckState.Checked if row in kept else Qt.CheckState.Unchecked)
             if (picture := self._thumbnail_paths.get(row)) is not None:
                 item.setIcon(picture_icon(picture))
-            self.tiles.addItem(item)
         self.tiles.blockSignals(False)
 
     def _set_picture(self, row: int, path: Path) -> None:
@@ -232,60 +178,3 @@ class SimilarReviewSection(DuplicatesReviewSection):
             ).groups
 
         return find
-
-    def _other_drive(self) -> Path | None:
-        """Where to delete too, or ``None`` if the user doesn't want it."""
-        text = self.other_edit.text().strip()
-        return Path(text) if text and self.both_check.isChecked() else None
-
-    def _confirm_delete_dialog(self, files: int, total_bytes: int) -> bool:
-        other = self._other_drive()
-        text = f"Move {files:,} photo(s), {humanize.naturalsize(total_bytes)}, to the trash"
-        if other is None:
-            text += " of this folder only? The other drive keeps its copies until the next sync."
-        elif other.is_dir():
-            text += " on both drives?"
-        else:
-            text += (
-                f"? The other drive isn't connected ({other}), so its copies stay there until "
-                "the next sync."
-            )
-        reply = QMessageBox.question(
-            self.widget,
-            "Delete photos",
-            text + " You can undo this.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        return reply == QMessageBox.StandardButton.Yes
-
-    def _describe_delete(self, result: OperationResult) -> str:
-        if self._last_report is None:
-            return super()._describe_delete(result)
-        return self._last_report.describe()
-
-    def _delete_chosen(
-        self, directory: Path
-    ) -> Callable[[QtProgressReporter, CancelToken], OperationResult]:
-        root = library.find_root(directory) or directory
-        groups, selections = list(self._review_groups), list(self._selections)
-        other = self._other_drive()
-
-        def delete(rep: QtProgressReporter, _cancel: CancelToken) -> OperationResult:
-            report = similar.delete_reviewed(
-                root, groups, selections, other_root=other, reporter=rep
-            )
-            self._last_report = report
-            return OperationResult(
-                processed=len(report.library.deleted),
-                failed=len(report.library.failed),
-                total_bytes=report.library.freed_bytes,
-                operation_id=report.library.operation_id,
-            )
-
-        return delete
-
-    def _undo_delete(self, directory: Path, operation_id: str) -> trash_module.UndoReport:
-        if self._last_report is None:
-            return super()._undo_delete(directory, operation_id)
-        return remove.undo(self._last_report)

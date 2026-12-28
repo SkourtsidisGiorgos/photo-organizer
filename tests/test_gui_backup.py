@@ -90,7 +90,7 @@ def test_it_finds_the_drives_by_itself(
     assert [edit.text() for edit in view.edits] == [str(d) for d in drives]
     assert store.get_str(SettingsKey.LAST_SYNC_ROOT_B) == str(drives[1])
     for label in view.drive_labels:
-        assert label.text().startswith("● Connected, 1 files. Last backup today.")
+        assert label.text().startswith("Connected, 1 files. Last backup today.")
     assert view.note_texts() == ["✓ Nothing is due. Back up after taking new photos."]
 
 
@@ -122,7 +122,8 @@ def test_it_reminds_from_memory_when_the_drives_are_away(
     again = BackupView(window, SettingsStore(store.path))
     qtbot.addWidget(again.widget)
 
-    assert all(label.text().startswith("○ Not connected.") for label in again.drive_labels)
+    assert all(label.text().startswith("Not connected.") for label in again.drive_labels)
+    assert [dot.text() for dot in again.drive_dots] == ["○", "○"]
     notes = " ".join(again.note_texts())
     assert "ONE: This drive is about to fail." in notes
     assert "The last backup was 3 months ago." in notes
@@ -140,7 +141,8 @@ def test_plugging_in_a_drive_is_noticed(
     media.with_name("away").rename(media)
     with qtbot.waitSignal(view.signals.drives_shown, timeout=15000):
         pass  # the timer has to see it
-    assert view.drive_labels[0].text().startswith("● Connected")
+    assert view.drive_labels[0].text().startswith("Connected")
+    assert view.drive_dots[0].text() == "●"
 
 
 def test_the_one_button(

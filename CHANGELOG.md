@@ -8,6 +8,7 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
 
 ### Fixed
 
+- Rows with an uncertain date can be read in the dark theme.
 - **Import from phone**: both drives now know what was imported, not only the one the files went to first. If
   that one had failed, photos you deleted on purpose would have come back from the phone.
 - **Sync** no longer copies back files you cleaned from one drive, copies files again because they are
@@ -57,6 +58,12 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
   them. A drive that is connected but doesn't open is pointed out, and can be repaired after a question.
 - **Drive health** remembers the number of damaged spots of each drive. It warns when the number grows, not
   for a few old ones.
+- **Clean** shows the photos it found in Blurry, Small images and JPG + RAW, so you can look at them and
+  choose. Nothing is marked for deletion until you click it.
+- **Clean** deletes from both drives at once on every tab, with undo. On the other drive a file stays if the
+  copy, better photo or RAW that you keep isn't there.
+- **Gallery** and **Dashboard** open the library by themselves, and folder fields fill in with it.
+- The app remembers the size of its window.
 - **History**, and `history`: what was done with the photos and when, saved on both drives.
 - **An icon in the applications menu**: `packaging/install-linux.sh` installs the app for the current user.
   `menu-icon` and a button in Settings add only the icon.
@@ -82,6 +89,9 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
 ### Changed
 
 - **Sync** and **Import** copy small files at least twice as fast. Every copy is still read back and checked.
+- A clearer app: the pages scroll instead of being squashed, the everyday ones come first, the log is
+  hidden until you ask for it, warnings have a bar of their own, and the texts use plainer words.
+- **Sync** opens the first tab that has something in it.
 - **Gallery** shows thumbnails as soon as each one is ready, and stops loading those you scrolled past.
 - Commands exit with 1 when any file failed or could not be read.
 - The content index is rebuilt once for dates after upgrading. Checksums are kept.

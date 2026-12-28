@@ -30,7 +30,7 @@ from typing import Literal, Protocol
 
 from PIL import Image
 
-from photorganizer.core import history, trash
+from photorganizer.core import history, remove, trash
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.index import CancellableToken, _null_token, digest_lookup
 from photorganizer.core.scan import scan
@@ -558,6 +558,50 @@ def _is_still_there(member: MemberInfo) -> bool:
         return False
 
 
+def _chosen(
+    groups: Sequence[ReviewGroup],
+    selections: Sequence[GroupSelection],
+    reporter: ProgressReporter,
+) -> list[tuple[MemberInfo, list[MemberInfo]]]:
+    """What the user chose to delete, each with the copies that stay and are still there."""
+    if len(groups) != len(selections):
+        raise ValueError("groups and selections must be the same length")
+    chosen: list[tuple[MemberInfo, list[MemberInfo]]] = []
+    for group, selection in zip(groups, selections, strict=True):
+        doomed = selection.to_delete(group)
+        kept = [m for i, m in enumerate(group.members) if i in selection.kept]
+        there = [m for m in kept if _is_still_there(m)] if doomed else []
+        if doomed and not there:
+            log_and_report(
+                logger,
+                reporter,
+                logging.WARNING,
+                f"Keeping every copy of {kept[0].path.name}: the one you chose to keep has "
+                f"changed or is gone. Scan again.",
+            )
+            continue
+        chosen += [(m, there) for m in doomed]
+    return chosen
+
+
+def delete_reviewed(
+    root: Path,
+    groups: Sequence[ReviewGroup],
+    selections: Sequence[GroupSelection],
+    *,
+    other_root: Path | None = None,
+    reporter: ProgressReporter = NULL_REPORTER,
+) -> remove.RemoveReport:
+    """Like :func:`apply_review`, but on both drives if ``other_root`` is the other one."""
+    kept = {
+        member.path: [k.path for k in stays]
+        for member, stays in _chosen(groups, selections, reporter)
+    }
+    return remove.delete_selected(
+        root, list(kept), other_root=other_root, kept=kept, reporter=reporter
+    )
+
+
 def apply_review(
     root: Path,
     groups: Sequence[ReviewGroup],
@@ -578,24 +622,7 @@ def apply_review(
     Time passes between the scan and the click: a group none of whose kept files is still there
     is left alone, because its "duplicates" are the only copies left.
     """
-    if len(groups) != len(selections):
-        raise ValueError("groups and selections must be the same length")
-
-    to_delete: list[MemberInfo] = []
-    for group, selection in zip(groups, selections, strict=True):
-        doomed = selection.to_delete(group)
-        kept = [m for i, m in enumerate(group.members) if i in selection.kept]
-        if doomed and not any(_is_still_there(m) for m in kept):
-            log_and_report(
-                logger,
-                reporter,
-                logging.WARNING,
-                f"Keeping every copy of {kept[0].path.name}: the one you chose to keep has "
-                f"changed or is gone. Scan again.",
-            )
-            continue
-        to_delete.extend(doomed)
-
+    to_delete = [m for m, _kept in _chosen(groups, selections, reporter)]
     result = OperationResult()
     total_bytes = sum(m.size for m in to_delete)
     result.total_bytes = total_bytes

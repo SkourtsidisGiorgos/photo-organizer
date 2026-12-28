@@ -128,7 +128,7 @@ def test_delete_on_both_drives_and_undo(
 def test_only_this_drive_when_the_box_is_off(
     qtbot, tab: SimilarReviewSection, drives: tuple[Path, Path]
 ) -> None:
-    tab.both_check.click()
+    tab.other.check.click()
     tab._untick_smaller_copies()
     tab.confirm_delete = lambda _files, _size: True
     with qtbot.waitSignal(tab.signals.delete_finished, timeout=15000):
@@ -150,9 +150,9 @@ def test_the_question_says_where(
 
     monkeypatch.setattr(QMessageBox, "question", answer)
     assert not tab.confirm_delete(3, 1000)
-    tab.other_edit.setText("/not/connected")
+    tab.other.edit.setText("/not/connected")
     tab.confirm_delete(3, 1000)
-    tab.both_check.click()
+    tab.other.check.click()
     tab.confirm_delete(3, 1000)
     assert "on both drives?" in asked[0]
     assert "isn't connected" in asked[1]

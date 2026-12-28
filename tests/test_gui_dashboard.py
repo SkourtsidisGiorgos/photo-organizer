@@ -18,7 +18,7 @@ from photorganizer.core import dates
 from photorganizer.core import index as index_module
 from photorganizer.gui.app import MainWindow
 from photorganizer.gui.log_bus import QtLogHandler
-from photorganizer.gui.views.dashboard import DashboardView, _bar
+from photorganizer.gui.views.dashboard import DashboardView
 from photorganizer.gui.views.settings import SettingsStore
 
 
@@ -49,20 +49,6 @@ def _jpeg(make_jpeg: callable, path: Path, *, dt: datetime | None) -> Path:
     return make_jpeg(path, dt=dt, color=(11, 22, 33))
 
 
-def test_backup_is_the_first_section_and_dashboard_the_second(qtbot, tmp_path: Path) -> None:
-    window = _shell(qtbot)
-    assert window.nav.item(0).text().endswith("Backup")
-    assert window.nav.item(1).text().endswith("Dashboard")
-    assert window.stack.currentIndex() == 0
-
-
-def test_bar_helper_scales_proportionally() -> None:
-    assert _bar(0, 10) == ""
-    assert _bar(5, 10) == _bar(5, 10)  # deterministic
-    assert len(_bar(10, 10)) > len(_bar(1, 10))
-    assert _bar(1, 10) != ""  # even a small nonzero count draws at least one block
-
-
 def test_refresh_with_no_index_uses_live_scan(qtbot, make_jpeg: callable, tmp_path: Path) -> None:
     lib = tmp_path / "lib"
     _jpeg(make_jpeg, lib / "2021" / "07" / "a.jpg", dt=datetime(2021, 7, 9))
@@ -76,7 +62,6 @@ def test_refresh_with_no_index_uses_live_scan(qtbot, make_jpeg: callable, tmp_pa
 
     assert view._report is not None
     assert view._report.source == "scan"
-    assert "live scan" in view.source_label.text()
     assert view._tile_values["files"].text() == "1"
     assert view.year_table.rowCount() == 1
     assert view.year_table.item(0, 0).text() == "2021"
@@ -100,7 +85,7 @@ def test_refresh_with_index_reports_index_source_and_health_flags(
 
     assert view._report is not None
     assert view._report.source == "index"
-    assert "content index" in view.source_label.text()
+    assert view.source_label.text().startswith("As of ")
 
     # Health section should list the misplaced-file finding with an "Open Organize" action.
     assert view.health_layout.count() >= 1
