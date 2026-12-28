@@ -78,6 +78,8 @@ def main() -> None:
         dest.write_bytes(source.read_bytes()[:3])
         return
     shutil.copyfile(source, dest)
+    with (ROOT / "calls").open("a") as f:
+        f.write(f"finished {source.name}\n")
 
 
 if __name__ == "__main__":

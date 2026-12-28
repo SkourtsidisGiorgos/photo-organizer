@@ -15,6 +15,11 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
   month. Videos and DNGs now get the right local time, and dates in file names are used.
 - **Organize** never overwrites one source file with another, compares whole files before calling them
   duplicates, and can be run again on its own output without changing anything.
+- **Organize** no longer empties albums (`2024/12/Christmas`), `Screenshots` and `Chats` into the month
+  folders when it is run on the library itself, and the **Dashboard** no longer calls them misplaced.
+- **Import from phone**: Cancel no longer cuts the phone off in the middle of a file, which could leave its
+  connection stuck. Copies that are not needed any more don't stay on the computer.
+- **Import** lists files you already have with the place where they are, not with a made-up name.
 - **Import** says "do not format the source" whenever a file failed or was left behind.
 - **Dates** of videos are read even when exiftool is sandboxed (firejail, snap) and can't open the folder.
 - **Trash** still works after a drive is mounted at another path, and failed restores can be retried.
@@ -44,6 +49,8 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
   from a phone connected by USB. It continues after an interruption, and only copies what is new.
 - **Gallery** can delete the photos you select, from both drives at once, with undo. It lists folders
   outside `YEAR/MM`, such as `Chats/WhatsApp`, on their own, and opens faster on an indexed library.
+- **Gallery** shows a picture for every video, if ffmpeg is installed.
+- The computer stays awake during long jobs.
 - `sync run --layout`, `--deleted`, `--force`; `convert --overwrite`; `import --template`.
 - The app's Sync screen shows moved, deleted and unreadable files, can re-read every file, and asks
   again before running a plan that looks like a mistake.
@@ -56,6 +63,8 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
 
 ### Changed
 
+- **Sync** and **Import** copy small files at least twice as fast. Every copy is still read back and checked.
+- **Gallery** shows thumbnails as soon as each one is ready, and stops loading those you scrolled past.
 - Commands exit with 1 when any file failed or could not be read.
 - The content index is rebuilt once for dates after upgrading. Checksums are kept.
 - Tested with Python 3.14 and the newest versions of all dependencies. Only the core Qt package is

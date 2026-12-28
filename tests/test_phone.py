@@ -291,6 +291,7 @@ def test_a_file_that_arrives_incomplete_is_not_imported(fake: FakePhone, library
     assert result.imported == 2
     assert list(result.failed) == [f"{STORAGE}/DCIM/Camera/cut.jpg"]
     assert "3 of 10 bytes" in result.failed[f"{STORAGE}/DCIM/Camera/cut.jpg"]
+    assert _staged(fake) == []  # nothing stays on this computer when the import got to the end
     fake.clear("cutting")
     assert _new(_scan(library)) == {"camera": ["cut.jpg"]}
     assert phone.import_from_phone(_scan(library), ["camera"]).imported == 1
@@ -346,6 +347,48 @@ def test_cancelling_keeps_the_copied_files_for_the_next_time(
     assert phone.import_from_phone(_scan(library), ["camera"]).imported == 10
     assert len(fake.calls("copy")) == 6
     assert _staged(fake) == []
+
+
+def test_old_copies_do_not_stay_on_this_computer_when_a_file_fails(
+    fake: FakePhone, library: Path
+) -> None:
+    names = _camera(fake, 3)
+    token = Token(after=3)
+    phone.import_from_phone(_scan(library), ["camera"], reporter=token, is_cancelled=token)
+    assert len(_staged(fake)) == 3
+    (fake.files / STORAGE / "DCIM" / "Camera" / names[0]).unlink()  # so its copy isn't needed
+    fake.put("DCIM/Camera/cut.jpg", b"0123456789")
+    fake.set("cutting")
+
+    result = phone.import_from_phone(_scan(library), ["camera"])
+
+    assert (result.imported, len(result.failed)) == (2, 1)
+    assert _staged(fake) == []
+
+
+def test_cancelling_returns_at_once_and_does_not_cut_the_phone_off(
+    fake: FakePhone, library: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _camera(fake, 5)
+    scan = _scan(library)
+    fake.set("slow")
+    killed: list[object] = []
+    monkeypatch.setattr(phone.subprocess.Popen, "kill", killed.append)
+
+    class DuringTheSecondCopy:
+        def is_cancelled(self) -> bool:
+            return len(fake.calls("copy")) >= 2
+
+    result = phone.import_from_phone(scan, ["camera"], is_cancelled=DuringTheSecondCopy())
+
+    assert result.cancelled
+    assert killed == []
+    assert len(fake.calls("finished")) == 1  # the second one is still running...
+    fake.clear("slow")
+    assert phone.import_from_phone(_scan(library), ["camera"]).imported == 5
+    calls = (fake.root / "calls").read_text().splitlines()
+    second = [i for i, line in enumerate(calls) if line.startswith("finished")][1]
+    assert calls[second + 1].startswith("mount")  # ...and the next call waited for it
 
 
 def test_a_half_copied_leftover_is_not_trusted(fake: FakePhone, library: Path) -> None:

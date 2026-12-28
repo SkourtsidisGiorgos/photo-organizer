@@ -156,6 +156,9 @@ Space in the full-size view) and delete them from both drives at once. They go t
 and **Undo** brings them back. On the other drive, only a file in the same folder with the same content
 is deleted. If that drive isn't connected, the next Sync lists the files under "Deleted".
 
+Videos show a picture if [ffmpeg](https://ffmpeg.org/) is installed. The computer doesn't go to sleep by
+itself while the app is working. Closing a laptop's lid still pauses the job until you open it again.
+
 Scans, previews and compares never change your photos. Closing the window
 during a job stops the job safely first. The full log is written to
 `~/.local/state/photorganizer/logs/`.
@@ -189,8 +192,10 @@ of these that is available:
 3. The file's modification date. These files are marked "low confidence" in previews.
 
 A RAW and its JPG, the two halves of a Live Photo, and `.xmp`/`.aae` edits stay together. Dates in
-videos and some RAW formats need [ExifTool](https://exiftool.org/) installed. If your system runs it
-in a sandbox (Firejail), the app warns that it can't see some folders.
+videos and some RAW formats need [ExifTool](https://exiftool.org/) installed.
+
+Organizing a library again leaves alone what was put somewhere on purpose: albums inside the right month,
+such as `2024/12/Christmas/`, and everything in `Screenshots/` and `Chats/`.
 
 ## What Changed in v2.0
 

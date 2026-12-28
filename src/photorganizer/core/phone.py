@@ -119,7 +119,7 @@ GROUPS: Final[tuple[PhoneGroup, ...]] = (
         "screenshots",
         "Screenshots",
         ("DCIM/Screenshots", "Pictures/Screenshots", "DCIM/ScreenRecorder", "Movies/ScreenRecords"),
-        "Screenshots/{year}/{month}",
+        f"{templates.SCREENSHOTS_FOLDER}/{{year}}/{{month}}",
     ),
     PhoneGroup(
         "whatsapp",
@@ -131,28 +131,28 @@ GROUPS: Final[tuple[PhoneGroup, ...]] = (
             "Pictures/WhatsApp",
             "Movies/WhatsApp",
         ),
-        "Chats/WhatsApp/{year}",
+        f"{templates.CHATS_FOLDER}/WhatsApp/{{year}}",
         suggested=False,
     ),
     PhoneGroup(
         "viber",
         "Viber",
         ("Pictures/Viber", "Movies/Viber"),
-        "Chats/Viber/{year}",
+        f"{templates.CHATS_FOLDER}/Viber/{{year}}",
         suggested=False,
     ),
     PhoneGroup(
         "messenger",
         "Messenger",
         ("Pictures/Messenger", "Movies/Messenger"),
-        "Chats/Messenger/{year}",
+        f"{templates.CHATS_FOLDER}/Messenger/{{year}}",
         suggested=False,
     ),
     PhoneGroup(
         "telegram",
         "Telegram",
         ("Pictures/Telegram", "Movies/Telegram"),
-        "Chats/Telegram/{year}",
+        f"{templates.CHATS_FOLDER}/Telegram/{{year}}",
         suggested=False,
     ),
     PhoneGroup("camera", "Camera", ("DCIM/Camera",)),
@@ -230,6 +230,22 @@ def _join(*parts: str) -> str:
     return "/".join(part for part in parts if part)
 
 
+#: Calls the user cancelled, which are left to end by themselves. See :func:`_gio`.
+_abandoned: list[subprocess.Popen[str]] = []
+
+
+def _wait_for_abandoned(token: CancellableToken) -> None:
+    """The phone does one thing at a time, so what was cancelled has to end first."""
+    until = time.monotonic() + _LIST_TIMEOUT
+    while _abandoned:
+        if _abandoned[0].poll() is not None or time.monotonic() > until:
+            _abandoned.pop(0)
+        elif token.is_cancelled():
+            raise _Cancelled
+        else:
+            time.sleep(0.1)
+
+
 def _gio(
     *args: str,
     token: CancellableToken = _null_token,
@@ -240,9 +256,13 @@ def _gio(
 
     ``watch`` is the file being written: when it stops growing for :data:`_PATIENCE` seconds,
     the call is given up. Raises :class:`PhoneError`, or :class:`_Cancelled`.
+
+    Cancelling returns at once but lets the call end by itself. Cutting it off can leave the
+    phone's connection stuck until the cable is unplugged.
     """
     if token.is_cancelled():
         raise _Cancelled
+    _wait_for_abandoned(token)
     try:
         process = subprocess.Popen(
             ["gio", *args],
@@ -272,11 +292,14 @@ def _gio(
             given_up = (watch is not None and now - changed > _PATIENCE) or (
                 timeout is not None and now - started > timeout
             )
-            if given_up or token.is_cancelled():
+            if given_up:
                 process.kill()
                 process.communicate()
-                if given_up:
-                    raise PhoneSilentError("The phone stopped answering.") from None
+                raise PhoneSilentError("The phone stopped answering.") from None
+            if token.is_cancelled():
+                # Someone has to read its output, or it would wait forever to write it.
+                threading.Thread(target=process.communicate, daemon=True).start()
+                _abandoned.append(process)
                 raise _Cancelled from None
     if process.returncode != 0:
         lines = [line for line in err.strip().splitlines() if line]
@@ -626,34 +649,6 @@ def _collect_leftovers(staging: Path, waiting: Path) -> dict[str, Path]:
     }
 
 
-@contextlib.contextmanager
-def _keep_awake() -> Iterator[None]:
-    """Keep the computer from going to sleep, where the desktop allows that."""
-    process = None
-    if shutil.which("systemd-inhibit"):
-        with contextlib.suppress(OSError):
-            # "cat" ends when its input is closed, so this can't outlive the app.
-            process = subprocess.Popen(
-                [
-                    "systemd-inhibit",
-                    "--what=sleep:idle",
-                    "--who=Photo Organizer",
-                    "--why=Importing photos from a phone",
-                    "cat",
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-    try:
-        yield
-    finally:
-        if process is not None and process.stdin is not None:
-            with contextlib.suppress(OSError):
-                process.stdin.close()
-            process.wait()
-
-
 def import_from_phone(
     scan: PhoneScan,
     groups: Sequence[str],
@@ -716,28 +711,27 @@ def import_from_phone(
             hand_over(None)
 
     thread = threading.Thread(target=copy_all, name="phone-copy", daemon=True)
-    with _keep_awake():
-        thread.start()
-        try:
-            while not user.is_cancelled():
-                try:
-                    item = batches.get(timeout=0.2)
-                except queue.Empty:
-                    continue
-                if item is None:
-                    break
-                if isinstance(item, BaseException):
-                    result.stopped = str(item)
-                    logger.info("Phone import stopped", exc_info=item)
-                    break
-                _import_batch(item, scan, result, pair_companions, token)
-        finally:
-            token.stop()
-            thread.join()
+    thread.start()
+    try:
+        while not user.is_cancelled():
+            try:
+                item = batches.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            if isinstance(item, BaseException):
+                result.stopped = str(item)
+                logger.info("Phone import stopped", exc_info=item)
+                break
+            _import_batch(item, scan, result, pair_companions, token)
+    finally:
+        token.stop()
+        thread.join()
 
     result.cancelled = user.is_cancelled()
     result.duration_seconds = time.time() - started
-    if not (result.cancelled or result.stopped or result.failed):
+    if not (result.cancelled or result.stopped):  # else the next import uses what is there
         shutil.rmtree(home, ignore_errors=True)
     log_and_report(
         logger,

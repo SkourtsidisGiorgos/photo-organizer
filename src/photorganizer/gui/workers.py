@@ -17,6 +17,7 @@ slots, and the background thread only ever emits signals.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 from collections.abc import Callable
@@ -25,6 +26,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QThread, Signal
 from shiboken6 import isValid
 
+from photorganizer.awake import keep_awake
 from photorganizer.models import OperationResult
 
 logger = logging.getLogger(__name__)
@@ -191,8 +193,11 @@ class Worker(QThread):
         return self._cancel.is_cancelled()
 
     def run(self) -> None:
+        # Copying to a second drive can take hours, and nobody touches the computer meanwhile.
+        awake = contextlib.nullcontext() if self.background else keep_awake("Working on photos")
         try:
-            result = self._fn(self._reporter, self._cancel)
+            with awake:
+                result = self._fn(self._reporter, self._cancel)
         except Exception as exc:
             # The view shows the message; the traceback is for the log file only.
             logger.info("Worker operation failed", exc_info=True)

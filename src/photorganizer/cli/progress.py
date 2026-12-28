@@ -15,6 +15,7 @@ from rich.progress import (
     TimeRemainingColumn,
 )
 
+from photorganizer.awake import keep_awake
 from photorganizer.models import OperationResult
 
 
@@ -37,8 +38,10 @@ class RichProgressReporter:
         self._task: TaskID | None = None
         self._total = 1
         self._unit_is_bytes = False
+        self._awake = keep_awake("Working on photos")
 
     def __enter__(self) -> RichProgressReporter:
+        self._awake.__enter__()
         self._progress.start()
         return self
 
@@ -49,6 +52,7 @@ class RichProgressReporter:
         tb: TracebackType | None,
     ) -> None:
         self._progress.stop()
+        self._awake.__exit__(None, None, None)
 
     def on_start(self, total_files: int, total_bytes: int) -> None:
         self._unit_is_bytes = total_bytes > 0
