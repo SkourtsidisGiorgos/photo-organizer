@@ -32,8 +32,8 @@ Decoding strategy
 * RAW files: the embedded preview via ``rawpy.extract_thumb()``; only if a RAW carries no
   embedded preview at all does it fall back to a fast half-size demosaic.
 * Raster images: decoded and downsampled directly with Pillow.
-* Video: never decoded here — an icon placeholder is returned immediately (first-frame
-  extraction is explicitly out of scope per prompt 06, so the feature is never blocked on it).
+* Video: a frame from the beginning, taken with the ``ffmpeg`` program and marked with a play
+  sign. Without ffmpeg, or if it can't read the video, an icon placeholder.
 * Anything that fails to decode (corrupt file, unsupported codec): a "broken" placeholder,
   logged, never raised — a bad file must never crash the review UI.
 
@@ -75,6 +75,10 @@ import contextlib
 import hashlib
 import io
 import logging
+import os
+import shutil
+import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -99,6 +103,8 @@ _PLACEHOLDER_VIDEO = "_placeholder_video.jpg"
 _PLACEHOLDER_BROKEN = "_placeholder_broken.jpg"
 _JPEG_QUALITY = 85
 _PREVIEW_SUBDIR = "_preview"
+#: Seconds to wait for one video frame. A sleeping hard disk needs about 10 to wake up.
+_FFMPEG_TIMEOUT = 30.0
 
 #: Default size for :func:`get_preview` — big enough to fill most windows without the cost
 #: of a full-resolution decode.
@@ -157,11 +163,21 @@ def _ensure_placeholder(thumbs_dir: Path, name: str, size: tuple[int, int], glyp
         glyph,
         fill=(220, 220, 220),
     )
-    thumbs_dir.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    image.save(tmp, "JPEG", quality=_JPEG_QUALITY)
-    tmp.replace(path)
+    _save(image, path)
     return path
+
+
+def _save(image: Image.Image, path: Path) -> None:
+    """Write a cache file. Several threads may write the same one, so each uses its own name."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+    try:
+        image.save(tmp, "JPEG", quality=_JPEG_QUALITY)
+        tmp.replace(path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 #: LibRaw's ``flip`` codes for a rotated camera, as counter-clockwise degrees.
@@ -195,7 +211,43 @@ def _raw_embedded_preview(source: Path) -> Image.Image:
     raise ValueError(f"Unsupported embedded thumbnail format: {thumb.format!r}")
 
 
+def can_show_videos() -> bool:
+    """Whether this computer has the program that reads a picture out of a video."""
+    return shutil.which("ffmpeg") is not None
+
+
+def _video_frame(source: Path, size: tuple[int, int]) -> Image.Image:
+    """A frame of a video, marked with a play sign. Raises if ffmpeg can't read it."""
+    error = ""
+    # The very first frame is often black or blurred, but a short clip has no later one.
+    for second in ("1", "0"):
+        command = ["ffmpeg", "-v", "error", "-nostdin", "-ss", second, "-i", str(source.absolute())]
+        command += ["-frames:v", "1", "-an", "-sn", "-vf"]
+        command += [f"scale={size[0]}:{size[1]}:force_original_aspect_ratio=decrease"]
+        command += ["-f", "image2pipe", "-c:v", "png", "-"]
+        done = subprocess.run(command, capture_output=True, timeout=_FFMPEG_TIMEOUT)
+        if done.stdout:
+            image = Image.open(io.BytesIO(done.stdout)).convert("RGB")
+            break
+        error = done.stderr.decode(errors="replace").strip()
+    else:
+        raise ValueError(error.splitlines()[-1] if error else "ffmpeg found no picture in it")
+
+    radius = max(min(image.size) // 7, 6)
+    x, y = image.width // 2, image.height // 2
+    shade = Image.new("L", image.size, 0)
+    ImageDraw.Draw(shade).ellipse((x - radius, y - radius, x + radius, y + radius), fill=150)
+    image.paste((0, 0, 0), mask=shade)
+    half = radius * 0.5
+    ImageDraw.Draw(image).polygon(
+        [(x - half * 0.7, y - half), (x - half * 0.7, y + half), (x + half, y)], fill="white"
+    )
+    return image
+
+
 def _decode(source: Path, size: tuple[int, int]) -> Image.Image:
+    if source.suffix.lower() in VIDEO_FORMATS:
+        return _video_frame(source, size)
     if source.suffix.lower() in RAW_FORMATS:
         image = _raw_embedded_preview(source)
     else:
@@ -215,7 +267,8 @@ def get_thumbnail(root: Path, source: Path, *, size: tuple[int, int] = THUMB_SIZ
     """
     thumbs_dir = cache_dir_for(root)
 
-    if source.suffix.lower() in VIDEO_FORMATS:
+    is_video = source.suffix.lower() in VIDEO_FORMATS
+    if is_video and not can_show_videos():
         return Thumbnail(
             path=_ensure_placeholder(thumbs_dir, _PLACEHOLDER_VIDEO, size, "▶"),
             is_placeholder=True,
@@ -231,15 +284,17 @@ def get_thumbnail(root: Path, source: Path, *, size: tuple[int, int] = THUMB_SIZ
     except Exception as exc:
         logger.warning("Could not decode thumbnail for %s: %s", source, exc)
         return Thumbnail(
-            path=_ensure_placeholder(thumbs_dir, _PLACEHOLDER_BROKEN, size, "?"),
+            path=_ensure_placeholder(
+                thumbs_dir,
+                _PLACEHOLDER_VIDEO if is_video else _PLACEHOLDER_BROKEN,
+                size,
+                "▶" if is_video else "?",
+            ),
             is_placeholder=True,
             error=str(exc),
         )
 
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cache_path.with_name(cache_path.name + ".tmp")
-    image.save(tmp, "JPEG", quality=_JPEG_QUALITY)
-    tmp.replace(cache_path)
+    _save(image, cache_path)
     return Thumbnail(path=cache_path, is_placeholder=False)
 
 
@@ -255,7 +310,8 @@ def get_preview(
     """
     thumbs_dir = cache_dir_for(root)
 
-    if source.suffix.lower() in VIDEO_FORMATS:
+    is_video = source.suffix.lower() in VIDEO_FORMATS
+    if is_video and not can_show_videos():
         return Thumbnail(
             path=_ensure_placeholder(thumbs_dir, _PLACEHOLDER_VIDEO, size, "▶"),
             is_placeholder=True,
@@ -271,15 +327,17 @@ def get_preview(
     except Exception as exc:
         logger.warning("Could not decode preview for %s: %s", source, exc)
         return Thumbnail(
-            path=_ensure_placeholder(thumbs_dir, _PLACEHOLDER_BROKEN, size, "?"),
+            path=_ensure_placeholder(
+                thumbs_dir,
+                _PLACEHOLDER_VIDEO if is_video else _PLACEHOLDER_BROKEN,
+                size,
+                "▶" if is_video else "?",
+            ),
             is_placeholder=True,
             error=str(exc),
         )
 
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cache_path.with_name(cache_path.name + ".tmp")
-    image.save(tmp, "JPEG", quality=_JPEG_QUALITY)
-    tmp.replace(cache_path)
+    _save(image, cache_path)
     return Thumbnail(path=cache_path, is_placeholder=False)
 
 

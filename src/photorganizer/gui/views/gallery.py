@@ -116,6 +116,9 @@ def _dimensions(path: Path) -> tuple[int, int] | None:
         return None
 
 
+_VIDEO_HINT = "Video — use 'Open in system player' below."
+
+
 def _camera_model(path: Path) -> str | None:
     """Best-effort EXIF camera model for the preview strip, or ``None`` if unavailable."""
     from PIL import Image
@@ -383,7 +386,8 @@ class GalleryView:
         self._tree_worker: Worker | None = None
         self._entries_worker: Worker | None = None
         self._thumb_workers: list[Worker] = []
-        self._pending_thumb_paths: set[Path] = set()
+        #: Loads the pictures around the visible part of the grid.
+        self._grid_worker: Worker | None = None
         self._entries_generation = 0
         self._all_entries: list[_GridEntry] = []
         self._current_node: GalleryNode | None = None
@@ -761,7 +765,6 @@ class GalleryView:
         self._entries_generation += 1
         generation = self._entries_generation
         self._current_node = node
-        self._pending_thumb_paths.clear()
         self.status_label.setText("Loading…")
 
         captured: list[list[GalleryEntry]] = []
@@ -1053,57 +1056,68 @@ class GalleryView:
         if rng is None:
             return
         first, last = rng
-        pending_paths: list[Path] = []
-        for row in range(first, last + 1):
+        if self._grid_worker is not None:
+            # Those pictures have probably been scrolled away. What is still needed starts again.
+            self._grid_worker.cancel()
+            self._grid_worker = None
+        middle = (first + last) / 2
+        wanted: list[tuple[int, _GridEntry]] = []
+        for row in sorted(range(first, last + 1), key=lambda r: abs(r - middle)):
             grid_entry = self.model.entry_at(row)
-            if grid_entry is None or grid_entry.icon is not None:
-                continue
-            path = grid_entry.entry.path
-            if path in self._pending_thumb_paths:
-                continue
-            pending_paths.append(path)
-            self._pending_thumb_paths.add(path)
-        if not pending_paths:
+            if grid_entry is not None and grid_entry.icon is None:
+                wanted.append((row, grid_entry))
+        if not wanted:
             return
 
         generation = self._entries_generation
         size = (thumbnails.THUMB_SIZE[0], thumbnails.THUMB_SIZE[1])
-        captured: dict[Path, thumbnails.Thumbnail] = {}
+        loaded: list[tuple[int, _GridEntry, Path]] = []
+        shown = 0
 
         def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
-            for path in pending_paths:
+            for row, grid_entry in wanted:
                 if cancel.is_cancelled():
                     break
-                captured[path] = thumbnails.get_thumbnail(root, path, size=size)
-            return OperationResult(processed=len(captured))
+                path = grid_entry.entry.path
+                loaded.append(
+                    (row, grid_entry, thumbnails.get_thumbnail(root, path, size=size).path)
+                )
+                rep.on_file(path, 0)
+            return OperationResult(processed=len(loaded))
 
-        def on_done(_result: object) -> None:
+        def show_loaded(*_args: object) -> None:
+            nonlocal shown
+            while shown < len(loaded):
+                if generation == self._entries_generation:
+                    self._show_icon(*loaded[shown])
+                shown += 1
+
+        def settle() -> None:
+            show_loaded()
+            if self._grid_worker is worker:
+                self._grid_worker = None
             if worker in self._thumb_workers:
                 self._thumb_workers.remove(worker)
-            for path in pending_paths:
-                self._pending_thumb_paths.discard(path)
-            if generation != self._entries_generation:
-                return
-            for row, grid_entry in enumerate(self.model.rows()):
-                if grid_entry.icon is not None:
-                    continue
-                thumb = captured.get(grid_entry.entry.path)
-                if thumb is not None:
-                    self.model.set_icon(row, picture_icon(thumb.path))
             self.signals.thumbnails_loaded.emit()
 
         def on_failed(message: str) -> None:
-            if worker in self._thumb_workers:
-                self._thumb_workers.remove(worker)
-            for path in pending_paths:
-                self._pending_thumb_paths.discard(path)
             logger.warning("Thumbnail decode failed: %s", message)
-            self.signals.thumbnails_loaded.emit()
+            settle()
 
         worker = Worker(job, QtProgressReporter(), background=True)
+        self._grid_worker = worker
         self._thumb_workers.append(worker)
-        worker.deliver_to(self.widget, on_done, on_failed)
+        worker.deliver_to(self.widget, lambda _result: settle(), on_failed, on_progress=show_loaded)
         worker.start()
+
+    def _show_icon(self, row: int, grid_entry: _GridEntry, picture: Path) -> None:
+        if grid_entry.icon is not None:
+            return
+        grid_entry.icon = picture_icon(picture)
+        if self.model.entry_at(row) is not grid_entry:  # filtered or sorted meanwhile
+            rows = enumerate(self.model.rows())
+            row = next((i for i, other in rows if other is grid_entry), -1)
+        self.model.set_icon(row, grid_entry.icon)
 
     # --- Grid interactions --------------------------------------------------------------------
 
@@ -1199,8 +1213,8 @@ class GalleryView:
             parts.insert(2, f"Camera: {camera}")
         self.preview_exif_label.setText("  |  ".join(parts))
 
-        if is_video:
-            self.preview_image.setText("Video — use 'Open in system player' below.")
+        if is_video and not thumbnails.can_show_videos():
+            self.preview_image.setText(_VIDEO_HINT)
             return
         # The previous photo must not stay up under this one's name: Space selects by name.
         self.preview_image.setText("Loading…")
@@ -1216,7 +1230,10 @@ class GalleryView:
                 self._thumb_workers.remove(worker)
             if self._preview_row != row or not self._preview_open or not captured:
                 return
-            self._set_preview_pixmap(captured[0].path)
+            if is_video and captured[0].is_placeholder:
+                self.preview_image.setText(_VIDEO_HINT)
+            else:
+                self._set_preview_pixmap(captured[0].path)
 
         def on_failed(message: str) -> None:
             if worker in self._thumb_workers:

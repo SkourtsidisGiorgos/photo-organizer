@@ -9,6 +9,9 @@ scope per the prompt — only the custom list model's row data is checked).
 from __future__ import annotations
 
 import shutil
+import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -578,8 +581,8 @@ def test_preview_never_shows_one_photo_under_the_name_of_another(qtbot, tmp_path
     assert view.preview_image.pixmap().isNull()
     assert view.preview_image.text() == "Loading…"
     qtbot.waitUntil(lambda: not view.preview_image.pixmap().isNull(), timeout=8000)
-    view._show_preview_at(4)
-    assert view.preview_image.text().startswith("Video")
+    view._open_preview(4)
+    qtbot.waitUntil(lambda: view.preview_image.text().startswith("Video"), timeout=8000)
 
 
 def test_selected_photos_are_marked(qtbot, tmp_path: Path) -> None:
@@ -598,3 +601,78 @@ def test_selected_photos_are_marked(qtbot, tmp_path: Path) -> None:
 
     assert corner(0) == view.list_view.palette().highlight().color().name()
     assert corner(1) == before != corner(0)
+
+
+def test_pictures_appear_one_by_one_and_those_in_the_middle_first(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "library"
+    (root / "2023" / "01").mkdir(parents=True)
+    for i in range(5):
+        Image.new("RGB", (40, 40)).save(root / "2023" / "01" / f"{i}.jpg")
+    view = _make_view(qtbot, tmp_path)
+    go_on = threading.Event()
+    order: list[str] = []
+    real = thumbnails.get_thumbnail
+
+    def slow(root: Path, path: Path, **options: object) -> object:
+        order.append(path.name)
+        if len(order) == 3:
+            go_on.wait(8)
+        return real(root, path, **options)
+
+    monkeypatch.setattr(thumbnails, "get_thumbnail", slow)
+    try:
+        _load(qtbot, view, root)
+        qtbot.waitUntil(
+            lambda: sum(g.icon is not None for g in view.model.rows()) == 2, timeout=8000
+        )
+    finally:
+        go_on.set()
+    qtbot.waitUntil(lambda: all(g.icon is not None for g in view.model.rows()), timeout=8000)
+    assert order[0] == view.model.rows()[2].entry.path.name
+
+
+def test_scrolling_on_stops_loading_pictures_nobody_sees(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "library"
+    (root / "2023" / "01").mkdir(parents=True)
+    for i in range(40):
+        (root / "2023" / "01" / f"{i:02d}.jpg").write_bytes(b"x")
+    view = _make_view(qtbot, tmp_path)
+    picture = tmp_path / "picture.jpg"
+    Image.new("RGB", (9, 9)).save(picture)
+    asked: list[str] = []
+
+    def slow(_root: Path, path: Path, **_options: object) -> object:
+        asked.append(path.name)
+        time.sleep(0.02)
+        return thumbnails.Thumbnail(picture, False)
+
+    monkeypatch.setattr(thumbnails, "get_thumbnail", slow)
+    monkeypatch.setattr(view, "_visible_row_range", lambda: (0, 29))
+    _load(qtbot, view, root)
+    qtbot.waitUntil(lambda: len(asked) >= 2, timeout=8000)
+    monkeypatch.setattr(view, "_visible_row_range", lambda: (35, 39))
+
+    view._load_visible_thumbnails()
+
+    qtbot.waitUntil(lambda: view.model.rows()[35].icon is not None, timeout=8000)
+    qtbot.waitUntil(lambda: not view._thumb_workers, timeout=8000)
+    assert len(asked) < 25
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
+def test_full_size_view_shows_a_picture_of_a_video(qtbot, tmp_path: Path) -> None:
+    root = tmp_path / "library"
+    (root / "2023" / "01").mkdir(parents=True)
+    video = root / "2023" / "01" / "clip.mp4"
+    make = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:d=0.4", str(video)]
+    if subprocess.run(make, check=False).returncode != 0:
+        pytest.skip("this ffmpeg can't write videos")
+    view = _make_view(qtbot, tmp_path)
+    _load(qtbot, view, root)
+    view._open_preview(0)
+    qtbot.waitUntil(lambda: not view.preview_image.pixmap().isNull(), timeout=8000)
+    assert not view.preview_player_btn.isHidden()

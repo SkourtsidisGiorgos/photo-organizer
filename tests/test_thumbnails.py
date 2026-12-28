@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -353,3 +356,81 @@ def test_thumbnail_of_a_portrait_raw_is_upright(
     raw = tmp_path / "portrait.dng"
     raw.write_bytes(b"raw")
     assert _white_edge(thumbnails.get_thumbnail(tmp_path, raw).path) == edge
+
+
+# --- Videos ----------------------------------------------------------------------------------
+
+
+def _fake_ffmpeg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> None:
+    program = tmp_path / "bin" / "ffmpeg"
+    program.parent.mkdir()
+    program.write_text(f"#!/bin/sh\n{script}\n")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{program.parent}{os.pathsep}{os.environ['PATH']}")
+
+
+def _video(tmp_path: Path) -> Path:
+    video = tmp_path / "lib" / "clip.mp4"
+    video.parent.mkdir()
+    video.write_bytes(b"video")
+    return video
+
+
+def test_a_video_shows_a_frame_with_a_play_sign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Image.new("RGB", (256, 144), (200, 30, 30)).save(tmp_path / "frame.png")
+    _fake_ffmpeg(tmp_path, monkeypatch, f'cat "{tmp_path}/frame.png"')
+    video = _video(tmp_path)
+
+    thumb = thumbnails.get_thumbnail(video.parent, video)
+
+    assert not thumb.is_placeholder
+    with Image.open(thumb.path) as image:
+        assert image.size == (256, 144)
+        assert image.getpixel((5, 5))[0] > 180  # the frame
+        assert min(image.getpixel((128, 72))) > 200  # the white triangle
+
+
+def test_a_very_short_video_uses_its_first_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Image.new("RGB", (64, 64)).save(tmp_path / "frame.png")
+    only_at_0 = f'case "$*" in *"-ss 0 "*) cat "{tmp_path}/frame.png";; esac'
+    _fake_ffmpeg(tmp_path, monkeypatch, only_at_0)
+    video = _video(tmp_path)
+    assert not thumbnails.get_preview(video.parent, video).is_placeholder
+
+
+def test_a_video_that_cannot_be_read_gets_the_video_sign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_ffmpeg(tmp_path, monkeypatch, "echo 'moov atom not found' >&2; exit 1")
+    video = _video(tmp_path)
+    thumb = thumbnails.get_thumbnail(video.parent, video)
+    assert thumb.is_placeholder
+    assert thumb.error == "moov atom not found"
+    assert thumb.path.name == "_placeholder_video.jpg"
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
+def test_a_real_video(tmp_path: Path) -> None:
+    video = tmp_path / "clip.mp4"
+    make = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:d=0.4", str(video)]
+    if subprocess.run(make, check=False).returncode != 0:
+        pytest.skip("this ffmpeg can't write videos")
+    thumb = thumbnails.get_thumbnail(tmp_path, video)
+    assert not thumb.is_placeholder
+    with Image.open(thumb.path) as image:
+        assert image.size == (256, 144)
+
+
+def test_the_same_picture_can_be_loaded_twice_at_once(tmp_path: Path) -> None:
+    photo = tmp_path / "a.jpg"
+    Image.effect_noise((900, 900), 50).convert("RGB").save(photo)
+    for _ in range(5):
+        shutil.rmtree(thumbnails.cache_dir_for(tmp_path), ignore_errors=True)
+        with ThreadPoolExecutor(8) as pool:
+            jobs = [pool.submit(thumbnails.get_thumbnail, tmp_path, photo) for _ in range(8)]
+        assert all(not job.result().is_placeholder for job in jobs)
+    assert list(thumbnails.cache_dir_for(tmp_path).rglob("*.tmp")) == []
