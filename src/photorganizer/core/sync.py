@@ -23,6 +23,7 @@ until the caller explicitly accepts them.
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import os
 import threading
@@ -31,7 +32,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, Literal, get_args
 
@@ -170,6 +171,8 @@ class LibraryDiff:
     entries: list[DiffEntry] = field(default_factory=list)
     case_conflicts: list[CaseConflict] = field(default_factory=list)
     complete: bool = True
+    #: Files that came in later are not in here.
+    compared_at: datetime | None = None
     #: Folders that could not be listed. Files below them are missing from ``entries`` unless
     #: the other drive has them, so an empty-looking diff can still be hiding something.
     unreadable_dirs_a: list[str] = field(default_factory=list)
@@ -241,6 +244,8 @@ class SyncPlan:
     #: Plain-language reasons this plan may be a mistake. Non-empty means :func:`execute`
     #: refuses to run it without ``accept_risks=True``.
     risks: list[str] = field(default_factory=list)
+    #: See :attr:`LibraryDiff.compared_at`.
+    compared_at: datetime | None = None
 
     @property
     def needs_decision(self) -> list[SyncPlanItem]:
@@ -521,10 +526,16 @@ def _refresh(side: _Side, progress: ProgressReporter, token: CancellableToken) -
     side.unreadable_dirs = report.unreadable_dirs
 
 
-def _deep_verify(side: _Side, progress: ProgressReporter, token: CancellableToken) -> None:
+def _deep_verify(
+    side: _Side,
+    progress: ProgressReporter,
+    token: CancellableToken,
+    *,
+    since: timedelta | None = None,
+) -> None:
     """Re-hash one library and note which files no longer match their checksum."""
     log_and_report(logger, progress, logging.INFO, f"Deep-verifying: {side.root}")
-    report = index.verify(side.root, progress=progress, is_cancelled=token)
+    report = index.verify(side.root, since=since, progress=progress, is_cancelled=token)
     side.corrupt = {c.relative_path: c.actual_digest for c in report.corrupted_files}
     side.unreadable_files.update(report.unreadable_files)
 
@@ -571,6 +582,7 @@ def compare(
     root_b: Path,
     *,
     deep_verify: bool = False,
+    trust_checks_within: timedelta | None = None,
     progress: ProgressReporter = NULL_REPORTER,
     is_cancelled: CancellableToken | None = None,
 ) -> LibraryDiff:
@@ -583,6 +595,8 @@ def compare(
     still holds the old digest classifies as ``identical``. A file flagged corrupt on
     *both* sides is classified ``corrupt_a`` — neither side is a safe repair source,
     so any resolution copies whatever bytes are currently on the other disk.
+    ``trust_checks_within`` leaves out files that were found good that recently, so a deep
+    verify that was stopped can go on where it was.
 
     Raises :class:`SyncRootError` for roots that can't be compared, and ``OSError`` if a root
     itself can't be listed. For more than two drives, call :func:`compare_many`.
@@ -601,7 +615,8 @@ def compare(
         )
 
     a, b = _Side(root_a), _Side(root_b)
-    for job in (_refresh, _deep_verify) if deep_verify else (_refresh,):
+    deep = functools.partial(_deep_verify, since=trust_checks_within)
+    for job in (_refresh, deep) if deep_verify else (_refresh,):
         if not token.is_cancelled():
             _on_both(job, (a, b), progress=progress, token=token, together=same_disk is False)
     a.entries, b.entries = _load_entries(root_a), _load_entries(root_b)
@@ -610,6 +625,7 @@ def compare(
         root_a=root_a,
         root_b=root_b,
         complete=not token.is_cancelled(),
+        compared_at=datetime.now(UTC),
         unreadable_dirs_a=a.unreadable_dirs,
         unreadable_dirs_b=b.unreadable_dirs,
         mirrors_backwards=id_a.mirror_of == id_b.library_id,
@@ -686,7 +702,24 @@ def compare(
         )
     if not diff.complete:
         log_and_report(logger, progress, logging.WARNING, "Compare cancelled — diff is incomplete")
+    elif diff.is_identical and diff.entries:
+        _record_sync(root_a, root_b)
     return diff
+
+
+def _record_sync(root_a: Path, root_b: Path) -> None:
+    """Remember when the drives had everything in common, for :mod:`photorganizer.core.care`."""
+    try:
+        library.record_sync(root_a, root_b)
+    except OSError as exc:  # only a reminder will come too early
+        logger.warning("Can't write down the time of this sync: %s", exc)
+
+
+def _came_in_since(root: Path, moment: datetime | None) -> bool:
+    if moment is None:
+        return True
+    with IndexDB(root) as db:
+        return db.summary(moment.isoformat())[1] > 0
 
 
 def compare_many(
@@ -923,7 +956,11 @@ def plan(
 
     conflicted = {v for c in diff.case_conflicts for v in c.variants}
     result = SyncPlan(
-        mode=mode, root_a=diff.root_a, root_b=diff.root_b, case_conflicts=diff.case_conflicts
+        mode=mode,
+        root_a=diff.root_a,
+        root_b=diff.root_b,
+        case_conflicts=diff.case_conflicts,
+        compared_at=diff.compared_at,
     )
 
     for entry in diff.entries:
@@ -1169,6 +1206,9 @@ def execute(
     for root in (sync_plan.root_a, sync_plan.root_b):
         check_free_space(root, sync_plan.bytes_into(root))
 
+    late = any(
+        _came_in_since(root, sync_plan.compared_at) for root in (sync_plan.root_a, sync_plan.root_b)
+    )
     for item in sync_plan.items:
         if item.action == "skip":
             report.skipped += 1
@@ -1231,6 +1271,8 @@ def execute(
             logging.WARNING,
             "Sync cancelled — completed files are intact; re-run to finish the remainder",
         )
+    elif not (report.failed or report.unreadable or late):
+        _record_sync(sync_plan.root_a, sync_plan.root_b)
     progress.on_done(
         OperationResult(
             processed=report.copied + report.overwritten + report.moved + report.quarantined,

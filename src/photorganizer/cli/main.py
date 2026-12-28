@@ -13,7 +13,7 @@ import shlex
 import sqlite3
 import sys
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -25,9 +25,19 @@ from rich.markup import escape
 from rich.table import Table
 from typer.core import TyperGroup
 
-from photorganizer import __version__
+from photorganizer import __version__, desktop
 from photorganizer.cli.progress import RichProgressReporter, log_result
-from photorganizer.core import clean, convert, phone, phone_space, templates, trash
+from photorganizer.core import (
+    care,
+    clean,
+    convert,
+    disks,
+    phone,
+    phone_space,
+    similar,
+    templates,
+    trash,
+)
 from photorganizer.core import stats as stats_core
 from photorganizer.core.dedupe import Dedupe, GroupSelection, ReviewGroup, apply_review
 from photorganizer.core.fileops import InsufficientSpaceError
@@ -40,6 +50,7 @@ from photorganizer.core.importer import (
     plan_import,
 )
 from photorganizer.core.index import index_exists, status, update, verify
+from photorganizer.core.library import find_on_drives, find_root
 from photorganizer.core.organizer import DiskSpaceError, Organizer
 from photorganizer.core.scan import describe_types
 from photorganizer.core.sync import (
@@ -851,6 +862,79 @@ def free_phone_space(
         console.print(f"[red]{escape(result.stopped)}[/]")
     if result.kept or result.stopped:
         raise typer.Exit(code=1)
+
+
+@app.command("drives")
+def drives_command(
+    roots: list[Path] = typer.Argument(
+        None, help="Library roots. Default: the libraries on all connected drives."
+    ),
+) -> None:
+    """Show when the drives were last synced and checked, and how healthy they are."""
+    found = roots or find_on_drives(disks.external_drives())
+    if not found:
+        console.print("No library found on a connected drive. Pass its folder.")
+        raise typer.Exit(code=1)
+    facts = []
+    for root in found:
+        _require_dir(root)
+        facts.append(care.look_at(root))
+    now = datetime.now(UTC)
+    table = Table()
+    for column in ("Drive", "Files", "Last backup", "All files checked", "Condition"):
+        table.add_column(column)
+    for drive in facts:
+        table.add_row(
+            escape(f"{drive.name} ({drive.root})"),
+            f"{drive.files:,}",
+            care.in_words(drive.synced_at, now) if drive.synced_at else "not on record",
+            care.in_words(drive.checked_at, now) if drive.checked_at else "—",
+            escape(drive.health.text),
+        )
+    console.print(table)
+    due = care.reminders(facts, now=now)
+    for reminder in due:
+        console.print(f"[{'red' if reminder.urgent else 'yellow'}]{escape(reminder.text)}[/]")
+    if any(reminder.urgent for reminder in due):
+        raise typer.Exit(code=1)
+
+
+@app.command("similar")
+def similar_command(
+    root: Path = typer.Argument(..., help="Library root, or a folder in it."),
+) -> None:
+    """List photos that look alike: copies in other sizes, and series of one view.
+
+    Only lists them. To compare and delete them, use Clean, then Similar photos, in the app.
+    """
+    _require_dir(root)
+    with RichProgressReporter() as reporter:
+        report = similar.find_similar(find_root(root) or root, within=root, reporter=reporter)
+    for number, group in enumerate(report.groups, start=1):
+        console.print(f"[bold]Group {number}[/]: {group.note}")
+        for member in group.members:
+            size = f"{member.dimensions[0]}x{member.dimensions[1]}" if member.dimensions else "?"
+            text = f"  {member.path} ({size}, {humanize.naturalsize(member.size)})"
+            console.print(escape(text), soft_wrap=True)
+    console.print(f"{len(report.groups):,} group(s) in {report.pictures:,} picture(s).")
+    if report.unreadable:
+        console.print(f"[yellow]{report.unreadable:,} picture(s) could not be read.[/]")
+
+
+@app.command("menu-icon")
+def menu_icon(
+    remove_flag: bool = typer.Option(False, "--remove", help="Take the icon out of the menu."),
+) -> None:
+    """Add the app to the applications menu of a Linux desktop."""
+    if remove_flag:
+        console.print("Removed." if desktop.remove_from_menu() else "There was no icon.")
+        return
+    try:
+        entry = desktop.add_to_menu()
+    except OSError as exc:
+        console.print(f"[red]Error:[/] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    console.print(f"Added “Photo Organizer” to the applications menu ({escape(str(entry))}).")
 
 
 # --- Index commands ---------------------------------------------------------

@@ -1,19 +1,17 @@
-.PHONY: install lint format format-check typecheck test check run-gui run-cli build-gui run-bundle install-desktop install-desktop-bundle
+.PHONY: install lint format format-check typecheck test check run-gui run-cli build-gui run-bundle install-app install-desktop install-desktop-bundle
 
 install:
 	uv sync --locked --extra dev
 
-# Register the app with the desktop (Linux): gives it a proper name + icon in the
-# dock/taskbar/Alt-Tab instead of a generic Python icon. Re-run after moving the venv.
-install-desktop:
-	mkdir -p ~/.local/share/applications
-	sed \
-		-e "s|@EXEC@|$$(pwd)/.venv/bin/photorganizer-gui|" \
-		-e "s|@ICON@|$$(pwd)/src/photorganizer/gui/resources/icon.png|" \
-		packaging/photorganizer.desktop > ~/.local/share/applications/photorganizer.desktop
-	-update-desktop-database ~/.local/share/applications
+# Install the app for this user, with an icon in the applications menu (Linux). Rerun to update.
+install-app:
+	packaging/install-linux.sh
 
-# Same, but points Exec at the PyInstaller bundle instead of the venv (run after build-gui).
+# Only the icon, for the app in this folder's .venv. Rerun after moving the folder.
+install-desktop:
+	.venv/bin/photorganizer menu-icon
+
+# Only the icon, for the PyInstaller bundle (run after build-gui).
 install-desktop-bundle:
 	mkdir -p ~/.local/share/applications
 	sed \

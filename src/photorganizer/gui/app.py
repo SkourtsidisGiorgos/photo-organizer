@@ -17,11 +17,15 @@ import logging
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import humanize
 
 from photorganizer.events import NULL_REPORTER, log_and_report
 from photorganizer.models import OperationResult
+
+if TYPE_CHECKING:
+    from photorganizer.core.sync import LibraryDiff
 
 logger = logging.getLogger(__name__)
 
@@ -32,10 +36,21 @@ APP_NAME = "Photo Organizer"
 ICON_PATH = Path(__file__).parent / "resources" / "icon.png"
 
 #: Navigation sections shown in the sidebar. Real views replace the placeholders in 09-10.
-_SECTIONS = ("Dashboard", "Import", "Organize", "Gallery", "Clean", "Convert", "Sync", "Settings")
+_SECTIONS = (
+    "Backup",
+    "Dashboard",
+    "Import",
+    "Organize",
+    "Gallery",
+    "Clean",
+    "Convert",
+    "Sync",
+    "Settings",
+)
 
 #: Sidebar glyph per section (rendered in the nav item text; no icon assets needed).
 _SECTION_ICONS = {
+    "Backup": "🛟",
     "Dashboard": "📊",
     "Import": "📥",
     "Organize": "🗂",
@@ -670,6 +685,7 @@ def main() -> int:
     app.setDesktopFileName("photorganizer")
     app.setWindowIcon(QIcon(str(ICON_PATH)))
 
+    from .views.backup import BackupView
     from .views.clean import CleanView
     from .views.convert import ConvertView
     from .views.dashboard import DashboardView
@@ -716,13 +732,25 @@ def main() -> int:
     sync_view = SyncView(window, store)
     window.replace_view("Sync", sync_view.widget)
 
+    backup = BackupView(window, store)
+    window.replace_view("Backup", backup.widget)
+
+    def _open_sync(diff: LibraryDiff | None) -> None:
+        window.goto("Sync")
+        if diff is not None:
+            sync_view.show_diff(diff)
+
+    backup.open_sync = _open_sync
+
     settings = SettingsView(window, store)
     window.replace_view("Settings", settings.widget)
 
+    window.goto("Backup")
     window.window.show()
 
     _tell_user("Photo Organizer started.")
     _start_housekeeping(window, store, on_done=settings.refresh)
+    backup.start()
     exit_code = int(app.exec())
     stop_all_workers()  # the session can end without the window being closed first
     return exit_code

@@ -432,12 +432,15 @@ def remember_imported(
 
 def read_history(library: Path, phone: Phone) -> dict[str, ImportRecord]:
     """Everything ``library`` ever got from ``phone``: ``{path on the phone: record}``."""
-    known: dict[str, ImportRecord] = {}
     try:
-        text = _history_path(library, phone).read_text(encoding="utf-8", errors="replace")
+        return _read_records(_history_path(library, phone))
     except FileNotFoundError:
-        return known
-    for line in text.splitlines():
+        return {}
+
+
+def _read_records(history: Path) -> dict[str, ImportRecord]:
+    known: dict[str, ImportRecord] = {}
+    for line in history.read_text(encoding="utf-8", errors="replace").splitlines():
         # A line cut off by a crash only means that this file is copied once more.
         with contextlib.suppress(ValueError, KeyError, TypeError):
             record = json.loads(line)
@@ -448,6 +451,17 @@ def read_history(library: Path, phone: Phone) -> dict[str, ImportRecord]:
                 record.get("storage"),
             )
     return known
+
+
+def imported_groups(library: Path) -> set[str]:
+    """The keys of the groups that ``library`` ever got files of, from any phone."""
+    found = set()
+    for history in (library / STATE_DIR / "phones").glob("*.jsonl"):
+        with contextlib.suppress(OSError):
+            for path in _read_records(history):
+                if (group := _group_of(path)) is not None:
+                    found.add(group.key)
+    return found
 
 
 def is_unchanged(file: PhoneFile, record: ImportRecord | None) -> bool:

@@ -97,7 +97,7 @@ def test_duplicates_tab_mounts_inside_clean_view(qtbot, tmp_path: Path) -> None:
     window = _shell(qtbot)
     view = CleanView(window, _store(tmp_path))
     qtbot.addWidget(view.widget)
-    assert view.tabs.count() == 4
+    assert view.tabs.count() == 5
     assert isinstance(view.duplicates, DuplicatesReviewSection)
     assert view.tabs.widget(0) is view.duplicates.widget
 

@@ -6,6 +6,10 @@ RAW files, and manage your collection.
 
 ## Features
 
+- **Back up now**: One button copies new photos from your phone, makes both drives the same, and offers
+  to free up space on the phone
+- **Reminders**: The app opens with what needs attention: an old backup, a file that has only one copy,
+  a drive that is wearing out
 - **Import**: Copy new photos from a phone, camera, or SD card into your library, skip what is
   already there, and tell you whether the card can be formatted
 - **Organize**: Automatically sort photos/videos into `YEAR/MM/` folders by capture date
@@ -14,6 +18,8 @@ RAW files, and manage your collection.
   other drive
 - **Clean**: Remove duplicate photos, blurry or tiny images, and redundant JPGs when you have the
   RAW file. Everything goes to a trash folder first and can be restored
+- **Similar photos**: Compare near-identical shots, or a photo and its small WhatsApp copy, side by side
+  and keep the best
 - **Convert**: Transform RAW/DNG files to high-quality JPG with configurable quality settings
 - **Both CLI and GUI**: Use from the terminal (`photorganizer`) or as a desktop app
   (`photorganizer-gui`)
@@ -34,6 +40,17 @@ RAW files, and manage your collection.
 
 ## Installation
 
+### On a Linux desktop
+
+```bash
+git clone https://github.com/SkourtsidisGiorgos/photo-organizer.git
+photo-organizer/packaging/install-linux.sh
+```
+
+This installs the app for you alone, in `~/.local/share/photorganizer`, with an icon in the applications
+menu. Run it again after `git pull` to update, or with `--remove` to take it off. Python 3.11 or newer is
+needed; with [uv](https://docs.astral.sh/uv/) it is faster.
+
 ### From source (recommended for development)
 
 ```bash
@@ -52,7 +69,7 @@ uv venv && uv pip install -e ".[dev]"
 
 Linux users can download a pre-built `photorganizer-gui` bundle (built with PyInstaller).
 Extract the archive and run the `photorganizer-gui` binary inside. See the
-[release page](https://github.com/gskourtsidis/photo-organizer/releases) for downloads.
+[release page](https://github.com/SkourtsidisGiorgos/photo-organizer/releases) for downloads.
 
 Build your own bundle:
 ```bash
@@ -62,6 +79,28 @@ dist/photorganizer-gui/photorganizer-gui
 ```
 
 ## Usage
+
+### Back up with one button
+
+Open the app. The **Backup** page finds your drives when they are connected, and shows when they were last
+backed up and checked, how healthy they are, and what needs attention. It remembers this, so it can also
+remind you while the drives are in a drawer.
+
+**Back up now** does three things in a row:
+
+1. Copies new photos from the phone, if one is connected, to drive A. You choose which groups (camera,
+   screenshots, WhatsApp…).
+2. Copies whatever is missing on either drive to the other one.
+3. Shows what is now on both drives, and asks whether to delete it from the phone.
+
+It never decides for you: files with the same name but different content, moved files and deleted files are
+left alone and listed. The Sync page is the place to decide about them. **Check for damaged files** reads
+everything on both drives, which takes hours. If you stop it, it goes on where it was when you start it again
+within a day.
+
+In a terminal, `photorganizer drives` shows the same state and reminders. It exits with 1 if something is
+urgent. The health of a drive comes from the drive itself (S.M.A.R.T., through UDisks on Linux). Some USB
+adapters don't pass it on, and a drive can fail without a warning, so it doesn't replace the second copy.
 
 ### Keeping two drives the same
 
@@ -140,6 +179,18 @@ A file is deleted only if it was imported, hasn't changed since, and both copies
 two different disks without a fault. Everything else stays, with the reason. Photos of the last 30 days stay
 too, unless you choose otherwise (`--keep-days`). Deleting from a phone can't be undone.
 
+### Similar photos
+
+In the app: **Clean**, then **Similar photos**. It finds two kinds: the same picture in another size, such as
+what WhatsApp made of a photo, and photos of one view taken within 30 seconds. They are shown side by side,
+the largest and sharpest first (★). **Everything is kept until you untick it**, because two pictures can look
+alike and still differ in what matters. What you delete goes to the trash of both drives, and **Undo** brings
+it back.
+
+The first run reads every picture, which takes roughly 15 minutes for 15,000 pictures on a USB hard disk. After
+that it only reads new ones. `photorganizer similar /my/photos` lists the groups and deletes nothing. Videos and RAW files
+are left out.
+
 ### Other commands
 
 ```bash
@@ -162,7 +213,7 @@ Commands exit with 1 if any file failed, so they can be used in scripts.
 ### GUI
 
 Launch the desktop app with `photorganizer-gui`. It has the same operations as the command line, plus
-a gallery and a dashboard. In the gallery you can select photos (Ctrl+click, Shift+click, or drag a box;
+the backup page, a gallery and a dashboard. In the gallery you can select photos (Ctrl+click, Shift+click, or drag a box;
 Space in the full-size view) and delete them from both drives at once. They go to each drive's trash,
 and **Undo** brings them back. On the other drive, only a file in the same folder with the same content
 is deleted. If that drive isn't connected, the next Sync lists the files under "Deleted".

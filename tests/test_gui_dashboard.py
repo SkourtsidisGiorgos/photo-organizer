@@ -49,9 +49,10 @@ def _jpeg(make_jpeg: callable, path: Path, *, dt: datetime | None) -> Path:
     return make_jpeg(path, dt=dt, color=(11, 22, 33))
 
 
-def test_dashboard_is_first_nav_section(qtbot, tmp_path: Path) -> None:
+def test_backup_is_the_first_section_and_dashboard_the_second(qtbot, tmp_path: Path) -> None:
     window = _shell(qtbot)
-    assert window.nav.item(0).text().endswith("Dashboard")
+    assert window.nav.item(0).text().endswith("Backup")
+    assert window.nav.item(1).text().endswith("Dashboard")
     assert window.stack.currentIndex() == 0
 
 

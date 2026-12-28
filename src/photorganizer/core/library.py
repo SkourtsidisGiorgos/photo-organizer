@@ -14,7 +14,9 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
@@ -32,6 +34,8 @@ class LibraryIdentity:
     library_id: str
     #: Id of the library this one was last mirrored *from*, if any.
     mirror_of: str | None = None
+    #: When this library and another one last had all files in common.
+    synced_at: datetime | None = None
 
 
 def _path(root: Path) -> Path:
@@ -41,7 +45,12 @@ def _path(root: Path) -> Path:
 def _read(root: Path) -> LibraryIdentity | None:
     try:
         data = json.loads(_path(root).read_text(encoding="utf-8"))
-        return LibraryIdentity(str(data["library_id"]), data.get("mirror_of"))
+        synced_at = data.get("synced_at")
+        return LibraryIdentity(
+            str(data["library_id"]),
+            data.get("mirror_of"),
+            datetime.fromisoformat(synced_at) if synced_at else None,
+        )
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -49,14 +58,27 @@ def _read(root: Path) -> LibraryIdentity | None:
         return None
 
 
+def peek(root: Path) -> LibraryIdentity | None:
+    """The library's identity, if it has one already. Writes nothing."""
+    return _read(root)
+
+
+def peek_id(root: Path) -> str | None:
+    """The library's id, if it has one already."""
+    identity = _read(root)
+    return identity.library_id if identity is not None else None
+
+
 def _write(root: Path, identity: LibraryIdentity) -> None:
     path = _path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".porg-tmp")
-    tmp.write_text(
-        json.dumps({"library_id": identity.library_id, "mirror_of": identity.mirror_of}, indent=2),
-        encoding="utf-8",
-    )
+    data = {
+        "library_id": identity.library_id,
+        "mirror_of": identity.mirror_of,
+        "synced_at": identity.synced_at.isoformat() if identity.synced_at else None,
+    }
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     tmp.replace(path)
 
 
@@ -90,3 +112,33 @@ def record_mirror(source: Path, dest: Path) -> None:
     if a.mirror_of == b.library_id:
         # The user deliberately reversed the direction; the old one no longer holds.
         _write(source, replace(a, mirror_of=None))
+
+
+def record_sync(root_a: Path, root_b: Path) -> None:
+    """Remember on both drives that they have the same files now."""
+    now = datetime.now(UTC)
+    for root, identity in zip((root_a, root_b), identify_pair(root_a, root_b), strict=True):
+        _write(root, replace(identity, synced_at=now))
+
+
+def find_on_drives(drives: Iterable[Path]) -> list[Path]:
+    """The library on each of these drives: the drive itself, or a folder right on it.
+
+    A drive with several libraries gives the first one by name, and one without gives nothing.
+    """
+    found = []
+    for drive in drives:
+        try:
+            folders = [drive, *sorted(p for p in drive.iterdir() if p.is_dir())]
+            library = next((f for f in folders if _path(f).is_file()), None)
+        except OSError as exc:
+            logger.info("Can't look for a library on %s: %s", drive, exc)
+            continue
+        if library is not None:
+            found.append(library)
+    return found
+
+
+def find_root(folder: Path) -> Path | None:
+    """The library that ``folder`` belongs to: itself or a folder above it."""
+    return next((f for f in (folder, *folder.parents) if (f / STATE_DIR).is_dir()), None)

@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 import humanize
 from PySide6.QtCore import QObject, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QTableWidget
+from PySide6.QtWidgets import QLabel, QTableWidget
 
 from photorganizer.core import thumbnails
 from photorganizer.core import trash as trash_module
@@ -100,27 +100,20 @@ class _MemberTable(QTableWidget):
 
 
 class DuplicatesReviewSection:
-    """The Duplicates tab: find groups, review side by side, delete through trash."""
+    """The Duplicates tab: find groups, review side by side, delete through trash.
+
+    The Similar photos tab is a subclass. It has its own layout, finds and deletes in its own way
+    (see "What another kind of review does differently"), and shares everything else.
+    """
+
+    _THINGS = "duplicate(s)"
+    _MEMBERS = "copies"
+    _NOTHING_CHOSEN = "Delete duplicates"
 
     def __init__(self, shell: MainWindow, store: SettingsStore) -> None:
-        from PySide6.QtWidgets import (
-            QAbstractItemView,
-            QComboBox,
-            QGroupBox,
-            QHBoxLayout,
-            QHeaderView,
-            QLabel,
-            QLineEdit,
-            QListWidget,
-            QPushButton,
-            QSizePolicy,
-            QSpinBox,
-            QSplitter,
-            QVBoxLayout,
-            QWidget,
-        )
+        from PySide6.QtWidgets import QLineEdit, QListWidget, QPushButton, QWidget
 
-        from photorganizer.gui.widgets import mark_variant, polish_table
+        from photorganizer.gui.widgets import mark_variant
 
         self._shell = shell
         self._store = store
@@ -140,19 +133,60 @@ class DuplicatesReviewSection:
         self.confirm_delete: Callable[[int, int], bool] = self._confirm_delete_dialog
 
         self.widget = QWidget()
+        self.dir_edit = QLineEdit(store.get_str(SettingsKey.LAST_CLEAN_DIR))
+        self.dir_edit.setPlaceholderText("Folder to scan")
+        self.browse_btn = QPushButton("Browse…")
+        self.browse_btn.clicked.connect(self._on_browse)
+        self.scan_btn = QPushButton("Find duplicate groups")
+        mark_variant(self.scan_btn, "primary")
+        self.scan_btn.clicked.connect(self._on_scan)
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self._on_cancel)
+        self.totals_label = QLabel("No scan yet.")
+        self.totals_label.setWordWrap(True)
+        self.group_list = QListWidget()
+        self.group_list.setMinimumWidth(220)
+        self.group_list.setMaximumWidth(340)
+        self.group_list.currentRowChanged.connect(self._on_group_selected)
+        self.delete_btn = QPushButton(self._NOTHING_CHOSEN)
+        mark_variant(self.delete_btn, "danger")
+        self.delete_btn.setEnabled(False)
+        self.delete_btn.clicked.connect(self._on_delete)
+        self.undo_btn = QPushButton("Undo")
+        mark_variant(self.undo_btn, "primary")
+        self.undo_btn.setVisible(False)
+        self.undo_btn.clicked.connect(self._on_undo)
+        self.summary_label = QLabel("")
+        self.summary_label.setWordWrap(True)
+        self._build_layout()
+
+    def _build_layout(self) -> None:
+        from PySide6.QtWidgets import (
+            QAbstractItemView,
+            QComboBox,
+            QGroupBox,
+            QHBoxLayout,
+            QHeaderView,
+            QPushButton,
+            QSizePolicy,
+            QSpinBox,
+            QSplitter,
+            QVBoxLayout,
+            QWidget,
+        )
+
+        from photorganizer.gui.widgets import polish_table
+
         root = QVBoxLayout(self.widget)
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
 
         paths_box = QGroupBox("Folder")
         paths_layout = QHBoxLayout(paths_box)
-        self.dir_edit = QLineEdit(store.get_str(SettingsKey.LAST_CLEAN_DIR))
-        self.dir_edit.setPlaceholderText("Folder to scan")
-        browse = QPushButton("Browse…")
-        browse.clicked.connect(self._on_browse)
         paths_layout.addWidget(QLabel("Folder:"))
         paths_layout.addWidget(self.dir_edit, 1)
-        paths_layout.addWidget(browse)
+        paths_layout.addWidget(self.browse_btn)
         root.addWidget(paths_box)
 
         options_box = QGroupBox("Options")
@@ -167,7 +201,7 @@ class DuplicatesReviewSection:
         for label, value in _BULK_LABELS:
             self.default_strategy_combo.addItem(label.replace(" everywhere", ""), value)
         self._select_data(
-            self.default_strategy_combo, store.get_str(SettingsKey.DUPLICATE_BULK_STRATEGY)
+            self.default_strategy_combo, self._store.get_str(SettingsKey.DUPLICATE_BULK_STRATEGY)
         )
         self.default_strategy_combo.currentIndexChanged.connect(self._on_default_strategy_changed)
         options_layout.addWidget(QLabel("Default pick after scan:"))
@@ -176,27 +210,15 @@ class DuplicatesReviewSection:
         root.addWidget(options_box)
 
         actions = QHBoxLayout()
-        self.scan_btn = QPushButton("Find duplicate groups")
-        mark_variant(self.scan_btn, "primary")
-        self.scan_btn.clicked.connect(self._on_scan)
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setEnabled(False)
-        self.cancel_btn.clicked.connect(self._on_cancel)
         actions.addWidget(self.scan_btn)
         actions.addWidget(self.cancel_btn)
         actions.addStretch(1)
         root.addLayout(actions)
 
-        self.totals_label = QLabel("No scan yet.")
-        self.totals_label.setWordWrap(True)
         root.addWidget(self.totals_label)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        self.group_list = QListWidget()
-        self.group_list.setMinimumWidth(220)
-        self.group_list.setMaximumWidth(340)
-        self.group_list.currentRowChanged.connect(self._on_group_selected)
         splitter.addWidget(self.group_list)
 
         detail = QWidget()
@@ -237,22 +259,58 @@ class DuplicatesReviewSection:
         root.addWidget(splitter, 1)
 
         delete_row = QHBoxLayout()
-        self.delete_btn = QPushButton("Delete duplicates")
-        mark_variant(self.delete_btn, "danger")
-        self.delete_btn.setEnabled(False)
-        self.delete_btn.clicked.connect(self._on_delete)
-        self.undo_btn = QPushButton("Undo")
-        mark_variant(self.undo_btn, "primary")
-        self.undo_btn.setVisible(False)
-        self.undo_btn.clicked.connect(self._on_undo)
         delete_row.addWidget(self.delete_btn)
         delete_row.addWidget(self.undo_btn)
         delete_row.addStretch(1)
         root.addLayout(delete_row)
 
-        self.summary_label = QLabel("")
-        self.summary_label.setWordWrap(True)
         root.addWidget(self.summary_label)
+
+    # --- What another kind of review does differently -----------------------------------
+
+    def _find_groups(
+        self, directory: Path
+    ) -> Callable[[QtProgressReporter, CancelToken], list[ReviewGroup]]:
+        """What to run in the background to find the groups. Called on the UI thread."""
+        engine = self._build_dedupe(directory)
+
+        def find(rep: QtProgressReporter, cancel: CancelToken) -> list[ReviewGroup]:
+            groups = engine.find(reporter=rep, is_cancelled=cancel)
+            return engine.enrich(groups, is_cancelled=cancel)
+
+        return find
+
+    def _select_after_scan(self) -> None:
+        strategy: BulkStrategy = self._store.get_str(  # type: ignore[assignment]
+            SettingsKey.DUPLICATE_BULK_STRATEGY
+        )
+        self._apply_bulk(strategy)
+
+    def _delete_chosen(
+        self, directory: Path
+    ) -> Callable[[QtProgressReporter, CancelToken], OperationResult]:
+        """What to run in the background to delete what is chosen. Called on the UI thread."""
+        groups, selections = list(self._review_groups), list(self._selections)
+        return lambda rep, _cancel: apply_review(
+            directory, groups, selections, delete=True, reporter=rep
+        )
+
+    def _describe_delete(self, result: OperationResult) -> str:
+        return (
+            f"Moved {result.processed} file(s) to trash, {result.failed} failed — "
+            f"freed {humanize.naturalsize(result.total_bytes)}."
+        )
+
+    def _undo_delete(self, directory: Path, operation_id: str) -> trash_module.UndoReport:
+        return trash_module.undo(directory, operation_id)
+
+    def _clear_members(self) -> None:
+        self.table.setRowCount(0)
+
+    def _set_picture(self, row: int, path: Path) -> None:
+        item = self.table.item(row, _COL_THUMB)
+        if item is not None:
+            item.setIcon(picture_icon(path))
 
     # --- small helpers ----------------------------------------------------------------
 
@@ -292,7 +350,7 @@ class DuplicatesReviewSection:
         reply = QMessageBox.question(
             self.widget,
             "Confirm deletion",
-            f"Move {files} duplicate file(s) ({humanize.naturalsize(total_bytes)}) to trash?",
+            f"Move {files} {self._THINGS}, {humanize.naturalsize(total_bytes)}, to the trash?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -314,12 +372,11 @@ class DuplicatesReviewSection:
             return
         logger.info("Scanning %s for duplicate groups…", directory)
         self._shell.set_status("Scanning…")
-        engine = self._build_dedupe(directory)
+        find = self._find_groups(directory)
         captured: list[ReviewGroup] = []
 
         def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
-            groups = engine.find(reporter=rep, is_cancelled=cancel)
-            captured.extend(engine.enrich(groups, is_cancelled=cancel))
+            captured.extend(find(rep, cancel))
             return OperationResult(processed=len(captured))
 
         def on_done(_result: object) -> None:
@@ -327,10 +384,7 @@ class DuplicatesReviewSection:
             self._review_groups = captured
             self._selections = [GroupSelection() for _ in captured]
             self._keeper_index = [0] * len(captured)
-            strategy: BulkStrategy = self._store.get_str(  # type: ignore[assignment]
-                SettingsKey.DUPLICATE_BULK_STRATEGY
-            )
-            self._apply_bulk(strategy)
+            self._select_after_scan()
             logger.info("Found %d duplicate group(s).", len(captured))
             self._shell.set_status("Done")
             self._finish_worker()
@@ -346,10 +400,10 @@ class DuplicatesReviewSection:
         to_delete = selection.to_delete(group)
         total = len(self._review_groups)
         if not to_delete:
-            return f"Group {index + 1} of {total} — {len(group.members)} copies, keep all"
+            return f"Group {index + 1} of {total} — {len(group.members)} {self._MEMBERS}, keep all"
         reclaim = humanize.naturalsize(sum(m.size for m in to_delete))
         return (
-            f"Group {index + 1} of {total} — {len(group.members)} copies, "
+            f"Group {index + 1} of {total} — {len(group.members)} {self._MEMBERS}, "
             f"{len(to_delete)} will be deleted, saves {reclaim}"
         )
 
@@ -387,7 +441,7 @@ class DuplicatesReviewSection:
         if not self._review_groups:
             self.totals_label.setText("No scan yet.")
             self.delete_btn.setEnabled(False)
-            self.delete_btn.setText("Delete duplicates")
+            self.delete_btn.setText(self._NOTHING_CHOSEN)
             return
         self.totals_label.setText(
             f"{len(self._review_groups)} group(s) found — delete {files} file(s), "
@@ -395,15 +449,15 @@ class DuplicatesReviewSection:
         )
         self.delete_btn.setEnabled(files > 0)
         self.delete_btn.setText(
-            f"Delete {files} duplicate(s), {humanize.naturalsize(total_bytes)} → trash"
+            f"Delete {files} {self._THINGS}, {humanize.naturalsize(total_bytes)} → trash"
             if files
-            else "Delete duplicates"
+            else self._NOTHING_CHOSEN
         )
 
     def _on_group_selected(self, row: int) -> None:
         self._current_group = row
         if row < 0 or row >= len(self._review_groups):
-            self.table.setRowCount(0)
+            self._clear_members()
             return
         self._thumbnail_paths = {}
         self._populate_detail_rows()
@@ -476,9 +530,7 @@ class DuplicatesReviewSection:
                 return
             self._thumbnail_paths.update(captured)
             for i, path in captured.items():
-                item = self.table.item(i, _COL_THUMB)
-                if item is not None:
-                    item.setIcon(picture_icon(path))
+                self._set_picture(i, path)
             self.signals.thumbnails_loaded.emit(row)
 
         def on_failed(message: str) -> None:
@@ -574,13 +626,9 @@ class DuplicatesReviewSection:
             return
 
         directory = self._directory
-        groups = list(self._review_groups)
-        selections = list(self._selections)
+        delete = self._delete_chosen(directory)
         logger.info("Deleting %d reviewed duplicate(s)…", files)
         self._shell.set_status("Deleting…")
-
-        def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
-            return apply_review(directory, groups, selections, delete=True, reporter=rep)
 
         def on_done(result: object) -> None:
             assert isinstance(result, OperationResult)
@@ -589,12 +637,9 @@ class DuplicatesReviewSection:
             self._keeper_index = []
             self._current_group = -1
             self.group_list.clear()
-            self.table.setRowCount(0)
+            self._clear_members()
             if result.operation_id:
-                self.summary_label.setText(
-                    f"Moved {result.processed} file(s) to trash, {result.failed} failed — "
-                    f"freed {humanize.naturalsize(result.total_bytes)}."
-                )
+                self.summary_label.setText(self._describe_delete(result))
                 self._last_operation_id = result.operation_id
                 self._last_directory = directory
                 self.undo_btn.setText(f"Undo (restore {result.processed} file(s))")
@@ -604,7 +649,7 @@ class DuplicatesReviewSection:
             self._finish_worker()
             self.signals.delete_finished.emit()
 
-        self._start_worker(job, on_done)
+        self._start_worker(delete, on_done)
 
     def _on_undo(self) -> None:
         if self._last_operation_id is None or self._last_directory is None:
@@ -615,7 +660,7 @@ class DuplicatesReviewSection:
         self._shell.set_status("Undoing…")
 
         def job(rep: QtProgressReporter, cancel: CancelToken) -> OperationResult:
-            undo_report = trash_module.undo(directory, op_id, reporter=rep)
+            undo_report = self._undo_delete(directory, op_id)
             return OperationResult(
                 processed=undo_report.restored,
                 failed=undo_report.failed,

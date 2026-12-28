@@ -175,6 +175,7 @@ def test_visible_thumbnails_decode_into_the_model(qtbot, tmp_path: Path) -> None
     _select_node(qtbot, view, GalleryNode.for_month(2022, 5))
 
     assert view.model.rowCount() == 2
+    qtbot.waitUntil(lambda: all(g.icon is not None for g in view.model.rows()), timeout=8000)
     for i in range(view.model.rowCount()):
         grid_entry = view.model.entry_at(i)
         assert grid_entry is not None

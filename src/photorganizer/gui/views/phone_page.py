@@ -77,6 +77,8 @@ class PhonePage:
     _job_name = "Phone job"
     #: Shown when every file was handled but the job isn't over yet.
     _almost_done = "Almost done…"
+    #: Added to the progress while the job runs.
+    _hint = " Keep the phone unlocked and connected."
 
     def __init__(self, shell: MainWindow, store: SettingsStore) -> None:
         self._shell = shell
@@ -144,7 +146,7 @@ class PhonePage:
             speed = bytes_done / seconds
             left = humanize.naturaldelta((size - bytes_done) / speed)
             text += f", {humanize.naturalsize(speed)}/s, about {left} left"
-        self.status_label.setText(text + ". Keep the phone unlocked and connected.")
+        self.status_label.setText(f"{text}.{self._hint}")
 
     def _on_failed(self, message: str) -> None:
         self.status_label.setText(message)

@@ -42,7 +42,7 @@ from photorganizer.models import OperationResult
 if TYPE_CHECKING:
     from photorganizer.gui.app import MainWindow
 
-_KEEP_CHOICES = (
+KEEP_CHOICES = (
     ("the last 7 days", 7),
     ("the last 30 days", 30),
     ("the last 90 days", 90),
@@ -95,7 +95,7 @@ class PhoneSpacePage(PhonePage):
         self.back_btn = QPushButton("< Back")
         self.back_btn.clicked.connect(on_back)
         self.keep_combo = QComboBox()
-        for text_, days in _KEEP_CHOICES:
+        for text_, days in KEEP_CHOICES:
             self.keep_combo.addItem(text_, days)
         stored = self.keep_combo.findData(store.get_int(SettingsKey.PHONE_KEEP_DAYS))
         self.keep_combo.setCurrentIndex(stored if stored >= 0 else 1)
@@ -130,10 +130,7 @@ class PhoneSpacePage(PhonePage):
         """Use this library, and the drive it was last synced with."""
         if library:
             self.library_edit.setText(library)
-        a = self._store.get_str(SettingsKey.LAST_SYNC_ROOT_A)
-        b = self._store.get_str(SettingsKey.LAST_SYNC_ROOT_B)
-        partner = {a: b, b: a}.get(self.library_edit.text().strip(), "")
-        if partner:
+        if partner := self._store.synced_partner(self.library_edit.text().strip()):
             self.other_edit.setText(partner)
 
     def _browse(self, edit: QLineEdit) -> None:

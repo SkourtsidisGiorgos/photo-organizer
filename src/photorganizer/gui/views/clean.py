@@ -26,6 +26,7 @@ from PySide6.QtCore import QObject, Signal, SignalInstance
 from photorganizer.core import clean, trash
 from photorganizer.gui.views.duplicates import DuplicatesReviewSection
 from photorganizer.gui.views.settings import SettingsKey, SettingsStore
+from photorganizer.gui.views.similar import SimilarReviewSection
 from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
 from photorganizer.models import OperationResult
 
@@ -512,6 +513,7 @@ class CleanView:
         self._store = store
 
         self.duplicates = DuplicatesReviewSection(shell, store)
+        self.similar = SimilarReviewSection(shell, store)
         self.blurry = _BlurrySection(shell, store)
         self.small = _SmallSection(shell, store)
         self.pairs = _PairsSection(shell, store)
@@ -529,6 +531,7 @@ class CleanView:
         )
         self.tabs = QTabWidget()
         self.tabs.addTab(self.duplicates.widget, "Duplicates")
+        self.tabs.addTab(self.similar.widget, "Similar photos")
         self.tabs.addTab(self.blurry.widget, "Blurry")
         self.tabs.addTab(self.small.widget, "Small images")
         self.tabs.addTab(self.pairs.widget, "DNG+JPG pairs")

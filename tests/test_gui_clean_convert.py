@@ -89,7 +89,7 @@ def test_clean_view_mounts(qtbot, _store: SettingsStore) -> None:
     window = _shell(qtbot)
     view = CleanView(window, _store)
     qtbot.addWidget(view.widget)
-    assert view.tabs.count() == 4
+    assert view.tabs.count() == 5
 
 
 def test_clean_blurry_scan_populates_table(qtbot, _store: SettingsStore, tmp_path: Path) -> None:

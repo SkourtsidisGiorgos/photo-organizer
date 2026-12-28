@@ -10,7 +10,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import psutil
+
 _SYS_BLOCK = Path("/sys/dev/block")
+#: Where systems put drives that people plug in.
+_PLUGGED_IN = (Path("/media"), Path("/run/media"), Path("/mnt"), Path("/Volumes"))
 
 
 def physical_disk(path: Path) -> str | None:
@@ -38,3 +42,20 @@ def on_same_disk(a: Path, b: Path) -> bool | None:
     if disk_a is None or disk_b is None:
         return None
     return disk_a == disk_b
+
+
+def external_drives() -> list[Path]:
+    """The top folders of the drives that are plugged in, sorted by name."""
+    try:
+        mounts = [Path(p.mountpoint) for p in psutil.disk_partitions(all=True)]
+    except (OSError, RuntimeError):
+        return []
+    return sorted({m for m in mounts if any(base in m.parents for base in _PLUGGED_IN)})
+
+
+def drive_name(path: Path) -> str:
+    """What people call the drive that holds ``path``: ``PHOTOS``, or "This computer"."""
+    for folder in (path, *path.parents):
+        if any(base in folder.parents for base in _PLUGGED_IN) and os.path.ismount(folder):
+            return folder.name
+    return "This computer"

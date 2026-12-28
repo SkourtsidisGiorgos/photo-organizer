@@ -857,14 +857,8 @@ class GalleryView:
 
     def _stored_other_root(self, root: str) -> str:
         """The other drive's folder for ``root``: its partner in Sync, or the last one used here."""
-        pair = [
-            self._store.get_str(SettingsKey.LAST_SYNC_ROOT_A),
-            self._store.get_str(SettingsKey.LAST_SYNC_ROOT_B),
-        ]
-        if root and root in pair:
-            partner = pair[1 - pair.index(root)]
-            if partner and partner != root:
-                return partner
+        if partner := self._store.synced_partner(root):
+            return partner
         stored = self._store.get_str(SettingsKey.GALLERY_OTHER_ROOT)
         return stored if stored != root else ""
 
@@ -928,26 +922,9 @@ class GalleryView:
                 self._all_entries = [g for g in self._all_entries if g.entry.path not in gone]
                 self._apply_filter_and_sort()
                 self._refresh_tree()
-            self._finish_delete(self._describe(report))
+            self._finish_delete(report.describe())
 
         self._start_delete_worker(job, on_done, "Deleting…")
-
-    @staticmethod
-    def _describe(report: remove.RemoveReport) -> str:
-        parts = [f"Deleted {len(report.library.deleted)} file(s)"]
-        if report.other is not None:
-            parts[0] += f" here and {len(report.other.deleted)} on the other drive"
-        failed = len(report.library.failed) + len(report.other.failed if report.other else [])
-        if failed:
-            parts.append(f"{failed} could not be deleted, see the log")
-        if report.not_on_other:
-            parts.append(f"{len(report.not_on_other)} not found on the other drive")
-        if report.different_on_other:
-            parts.append(
-                f"{len(report.different_on_other)} kept on the other drive because "
-                "the content there is different"
-            )
-        return "; ".join(parts) + "."
 
     def _on_undo(self) -> None:
         if self._last_delete is None or self._delete_worker is not None:

@@ -315,6 +315,22 @@ class IndexDB:
         cur = self._require_conn().execute(f"SELECT {self._COLUMNS} FROM files")
         return [self._to_entry(row) for row in cur.fetchall()]
 
+    def summary(self, since: str) -> tuple[int, int, str | None]:
+        """How many files there are, how many came in after ``since``, and the oldest check.
+
+        Times are in ISO format. A file counts as checked when it was read to get its checksum.
+        """
+        row = (
+            self._require_conn()
+            .execute(
+                "SELECT COUNT(*), COALESCE(SUM(hashed_at > ?), 0), "
+                "MIN(MAX(hashed_at, COALESCE(verified_at, hashed_at))) FROM files",
+                (since,),
+            )
+            .fetchone()
+        )
+        return int(row[0]), int(row[1]), row[2]
+
     def get(self, relative_path: str) -> IndexEntry | None:
         """The record for one file, or ``None`` if it isn't indexed."""
         row = (

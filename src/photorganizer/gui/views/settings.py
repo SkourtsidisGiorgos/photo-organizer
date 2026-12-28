@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -26,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 import humanize
 
-from photorganizer import logging_setup
+from photorganizer import desktop, logging_setup
 from photorganizer.core import templates, thumbnails, trash
 from photorganizer.core.thumbnails import EvictionReport
 from photorganizer.core.trash import TrashOperationSummary, UndoReport
@@ -63,6 +64,11 @@ class SettingsKey:
     ORGANIZE_TEMPLATE: Final = "organize_template"
     PAIR_COMPANIONS: Final = "pair_companions"
     PHONE_KEEP_DAYS: Final = "phone_keep_days"
+    #: Groups to import with a backup, or ``None`` until the user has chosen.
+    BACKUP_PHONE_GROUPS: Final = "backup_phone_groups"
+    BACKUP_FREE_SPACE: Final = "backup_free_space"
+    #: What was last seen on the two drives, for reminders while they aren't connected.
+    KNOWN_DRIVES: Final = "known_drives"
     BLUR_THRESHOLD: Final = "blur_threshold"
     SMALL_DIMENSION: Final = "small_dimension"
     QUALITY: Final = "quality"
@@ -97,6 +103,9 @@ _DEFAULTS: dict[str, Any] = {
     SettingsKey.ORGANIZE_TEMPLATE: templates.DEFAULT_TEMPLATE,
     SettingsKey.PAIR_COMPANIONS: True,
     SettingsKey.PHONE_KEEP_DAYS: 30,
+    SettingsKey.BACKUP_PHONE_GROUPS: None,
+    SettingsKey.BACKUP_FREE_SPACE: True,
+    SettingsKey.KNOWN_DRIVES: [],
     SettingsKey.BLUR_THRESHOLD: 100.0,
     SettingsKey.SMALL_DIMENSION: 400,
     SettingsKey.QUALITY: 95,
@@ -187,6 +196,15 @@ class SettingsStore:
     def get_list(self, key: str) -> list[str]:
         value = self.get(key, [])
         return [str(v) for v in value] if isinstance(value, list) else []
+
+    def synced_partner(self, root: str) -> str:
+        """The folder on the other drive that ``root`` was last synced with, or ``""``."""
+        a, b = (
+            self.get_str(SettingsKey.LAST_SYNC_ROOT_A),
+            self.get_str(SettingsKey.LAST_SYNC_ROOT_B),
+        )
+        partner = {a: b, b: a}.get(root, "") if root else ""
+        return partner if partner != root else ""
 
     def set(self, key: str, value: Any) -> None:
         """Set ``key`` to ``value`` and persist immediately."""
@@ -315,6 +333,17 @@ class SettingsView:
         self._apply_log_level()
         self.log_level_combo.currentIndexChanged.connect(self._on_log_level_changed)
         app_form.addRow("Log level:", self.log_level_combo)
+
+        menu_row = QHBoxLayout()
+        self.menu_btn = QPushButton("Add to the applications menu")
+        self.menu_btn.setToolTip("Open the app with an icon, without a terminal")
+        self.menu_btn.clicked.connect(self._on_add_to_menu)
+        self.menu_label = QLabel("")
+        self.menu_label.setWordWrap(True)
+        menu_row.addWidget(self.menu_btn)
+        menu_row.addWidget(self.menu_label, 1)
+        if sys.platform.startswith("linux"):
+            app_form.addRow("Icon:", menu_row)
 
         root.addWidget(appearance_box)
 
@@ -591,6 +620,15 @@ class SettingsView:
             self.template_example_label.setText(f"Invalid template: {exc}")
             return
         self.template_example_label.setText(f"{rendered.as_posix()}/IMG_1234.jpg")
+
+    def _on_add_to_menu(self) -> None:
+        try:
+            desktop.add_to_menu()
+        except OSError as exc:
+            self.menu_label.setText(str(exc))
+            logger.warning("Can't add the app to the menu: %s", exc)
+        else:
+            self.menu_label.setText("Done. Look for “Photo Organizer” in your applications.")
 
     def _on_log_level_changed(self) -> None:
         self._apply_log_level()

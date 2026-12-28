@@ -133,6 +133,8 @@ class ReviewGroup:
     members: list[MemberInfo]
     suggested_keeper: int
     confidence: float
+    #: Why these belong together, if that isn't obvious.
+    note: str = ""
 
     @property
     def total_bytes(self) -> int:

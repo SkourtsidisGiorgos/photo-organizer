@@ -49,6 +49,22 @@ class RemoveReport:
     #: On the other drive under that name, but with other content or unreadable. Left alone.
     different_on_other: list[str] = field(default_factory=list)
 
+    def describe(self) -> str:
+        """What happened, in a sentence for the user."""
+        parts = [f"Deleted {len(self.library.deleted):,} file(s)"]
+        if self.other is not None:
+            parts[0] += f" here and {len(self.other.deleted):,} on the other drive"
+        if failed := len(self.library.failed) + (len(self.other.failed) if self.other else 0):
+            parts.append(f"{failed:,} could not be deleted, see the log")
+        if self.not_on_other:
+            parts.append(f"{len(self.not_on_other):,} not found on the other drive")
+        if self.different_on_other:
+            parts.append(
+                f"{len(self.different_on_other):,} kept on the other drive because the content "
+                "there is different"
+            )
+        return "; ".join(parts) + "."
+
 
 def _check_roots(root: Path, other_root: Path) -> None:
     a, b = root.resolve(), other_root.resolve()

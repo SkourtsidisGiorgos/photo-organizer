@@ -45,6 +45,14 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
 
 ### Added
 
+- **Backup**, the page the app now opens with: one button imports from the phone, syncs both drives, and
+  then asks whether to free up space on the phone. It finds the drives by itself, also under a new name.
+- **Reminders** on that page: an old backup or check, files that are on one drive only, and a drive that
+  reports problems. They are there without the drives, too. `drives` shows the same in a terminal.
+- **Similar photos** in Clean, and `similar`: finds small copies and near-identical shots, to compare side by
+  side and delete from both drives. Nothing is chosen for you.
+- **An icon in the applications menu**: `packaging/install-linux.sh` installs the app for the current user.
+  `menu-icon` and a button in Settings add only the icon.
 - **Import from phone** in the Import screen, and `import-phone`: copies new photos and videos straight
   from a phone connected by USB. It continues after an interruption, and only copies what is new.
 - **Free up phone space**, and `free-phone-space`: deletes photos from the phone that are on both drives,

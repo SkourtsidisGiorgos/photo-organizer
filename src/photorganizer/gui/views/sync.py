@@ -446,6 +446,14 @@ class SyncView:
 
         self._start_worker(job, on_done, drive_progress=True)
 
+    def show_diff(self, diff: LibraryDiff) -> None:
+        """Show a compare that was made elsewhere, ready to be decided on."""
+        if self._worker is not None:
+            return
+        self.a_edit.setText(str(diff.root_a))
+        self.b_edit.setText(str(diff.root_b))
+        self._set_diff(diff)
+
     def _forget_diff(self) -> None:
         """Drop the last compare and its plan, so Sync needs a new compare."""
         self._diff = None

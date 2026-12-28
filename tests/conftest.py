@@ -21,6 +21,8 @@ import piexif
 import pytest
 from PIL import Image
 
+from photorganizer.core import disks, drive_health
+
 
 @pytest.fixture(scope="session", autouse=True)
 def _isolate_log_dir(tmp_path_factory: pytest.TempPathFactory) -> None:
@@ -30,6 +32,13 @@ def _isolate_log_dir(tmp_path_factory: pytest.TempPathFactory) -> None:
     real per-user state directory during the test run.
     """
     os.environ["PHOTORGANIZER_LOG_DIR"] = str(tmp_path_factory.mktemp("logs"))
+
+
+@pytest.fixture(autouse=True)
+def _no_real_drives(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests away from the drives that happen to be plugged into this computer."""
+    monkeypatch.setattr(disks, "external_drives", lambda: [])
+    monkeypatch.setattr(drive_health, "check", lambda _folder: drive_health.UNKNOWN)
 
 
 @pytest.fixture
