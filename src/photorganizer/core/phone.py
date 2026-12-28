@@ -31,10 +31,10 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Final
+from typing import Final, Protocol, TypeVar
 from urllib.parse import quote, unquote, urlsplit
 
 from photorganizer.core import templates
@@ -80,7 +80,7 @@ class PhoneSilentError(PhoneError):
     """The phone is still there but nothing comes from it any more. Trying again won't help."""
 
 
-class _Cancelled(Exception):
+class PhoneCancelled(Exception):
     """The user stopped the job."""
 
 
@@ -197,6 +197,14 @@ class GroupScan:
         return sum(f.size for f in self.new)
 
 
+class _Grouped(Protocol):
+    @property
+    def group(self) -> PhoneGroup: ...
+
+
+_HasGroup = TypeVar("_HasGroup", bound=_Grouped)
+
+
 @dataclass(slots=True)
 class PhoneScan:
     """What is on the phone, by group. Groups without files are left out."""
@@ -241,7 +249,7 @@ def _wait_for_abandoned(token: CancellableToken) -> None:
         if _abandoned[0].poll() is not None or time.monotonic() > until:
             _abandoned.pop(0)
         elif token.is_cancelled():
-            raise _Cancelled
+            raise PhoneCancelled
         else:
             time.sleep(0.1)
 
@@ -255,13 +263,13 @@ def _gio(
     """Run ``gio`` and return its output.
 
     ``watch`` is the file being written: when it stops growing for :data:`_PATIENCE` seconds,
-    the call is given up. Raises :class:`PhoneError`, or :class:`_Cancelled`.
+    the call is given up. Raises :class:`PhoneError`, or :class:`PhoneCancelled`.
 
     Cancelling returns at once but lets the call end by itself. Cutting it off can leave the
     phone's connection stuck until the cable is unplugged.
     """
     if token.is_cancelled():
-        raise _Cancelled
+        raise PhoneCancelled
     _wait_for_abandoned(token)
     try:
         process = subprocess.Popen(
@@ -300,7 +308,7 @@ def _gio(
                 # Someone has to read its output, or it would wait forever to write it.
                 threading.Thread(target=process.communicate, daemon=True).start()
                 _abandoned.append(process)
-                raise _Cancelled from None
+                raise PhoneCancelled from None
     if process.returncode != 0:
         lines = [line for line in err.strip().splitlines() if line]
         raise PhoneError(lines[-1].removeprefix("gio: ") if lines else "The phone can't be read.")
@@ -385,22 +393,46 @@ def _history_path(library: Path, phone: Phone) -> Path:
     return library / STATE_DIR / "phones" / f"{phone.key}.jsonl"
 
 
-def remember_imported(library: Path, phone: Phone, files: Sequence[PhoneFile]) -> None:
-    """Record that ``files`` are in the library, so the next import leaves them out."""
+@dataclass(frozen=True, slots=True)
+class ImportRecord:
+    """What a library remembers about a file it got from a phone."""
+
+    size: int
+    modified: int
+    #: The content's checksum in hex, and the storage it was on. Not in the oldest records.
+    checksum: str | None = None
+    storage: str | None = None
+
+
+def remember_imported(
+    library: Path, phone: Phone, files: Sequence[tuple[PhoneFile, bytes | None]]
+) -> None:
+    """Record that these files, given with their checksums, are in the library.
+
+    The next import leaves them out, and :mod:`photorganizer.core.phone_space` can tell which
+    backup belongs to which file on the phone.
+    """
     if not files:
         return
     path = _history_path(library, phone)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
-        for file in files:
-            record = {"path": file.path, "size": file.size, "modified": file.modified}
+        for file, checksum in files:
+            record = {
+                "path": file.path,
+                "size": file.size,
+                "modified": file.modified,
+                "checksum": checksum.hex() if checksum is not None else None,
+                "storage": file.storage,
+            }
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
         f.flush()
         os.fsync(f.fileno())
 
 
-def _read_history(library: Path, phone: Phone) -> dict[str, tuple[int, int]]:
-    known: dict[str, tuple[int, int]] = {}
+def read_history(library: Path, phone: Phone) -> dict[str, ImportRecord]:
+    """Everything ``library`` ever got from ``phone``: ``{path on the phone: record}``."""
+    known: dict[str, ImportRecord] = {}
     try:
         text = _history_path(library, phone).read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
@@ -409,16 +441,21 @@ def _read_history(library: Path, phone: Phone) -> dict[str, tuple[int, int]]:
         # A line cut off by a crash only means that this file is copied once more.
         with contextlib.suppress(ValueError, KeyError, TypeError):
             record = json.loads(line)
-            known[str(record["path"])] = (int(record["size"]), int(record["modified"]))
+            known[str(record["path"])] = ImportRecord(
+                int(record["size"]),
+                int(record["modified"]),
+                record.get("checksum"),
+                record.get("storage"),
+            )
     return known
 
 
-def _is_known(file: PhoneFile, known: dict[str, tuple[int, int]]) -> bool:
-    if file.path not in known:
+def is_unchanged(file: PhoneFile, record: ImportRecord | None) -> bool:
+    """Whether ``file`` is still the one that was imported."""
+    if record is None:
         return False
-    size, modified = known[file.path]
     # Phones give local times, so all of them shift when a clock change or a trip moves the zone.
-    return size == file.size and (file.modified - modified) % 900 == 0
+    return record.size == file.size and (file.modified - record.modified) % 900 == 0
 
 
 # --- Scan ----------------------------------------------------------------------------------
@@ -435,6 +472,60 @@ def _group_of(path: str) -> PhoneGroup | None:
     return None
 
 
+def walk_media(
+    phone: Phone,
+    *,
+    reporter: ProgressReporter = NULL_REPORTER,
+    is_cancelled: CancellableToken | None = None,
+) -> Iterator[tuple[PhoneGroup, PhoneFile]]:
+    """Every photo and video on the phone with its group.
+
+    Hidden folders (trash, thumbnails) are skipped, and so are downloads and documents. Raises
+    :class:`PhoneError` if the phone can't be read, and :class:`PhoneCancelled`.
+    """
+    token = is_cancelled if is_cancelled is not None else _null_token
+    tops = {folder.partition("/")[0] for group in GROUPS for folder in group.folders} - {"Android"}
+
+    def walk(storage: str, folder: str) -> Iterator[tuple[PhoneGroup, PhoneFile]]:
+        for entry in _list(phone, _join(storage, folder), token):
+            path = f"{folder}/{entry.name}"
+            if entry.name.startswith("."):
+                continue
+            if entry.is_folder:
+                yield from walk(storage, path)
+            elif (
+                entry.size > 0
+                and MediaKind.from_suffix(PurePosixPath(path).suffix) is not None
+                and (group := _group_of(path)) is not None
+            ):
+                yield group, PhoneFile(path, entry.size, entry.modified, storage)
+
+    for storage in _connect(phone, token):
+        log_and_report(
+            logger,
+            reporter,
+            logging.INFO,
+            f"Reading the list of files on {phone.name}. With thousands of photos this takes "
+            "a minute or two.",
+        )
+        present = {e.name for e in _list(phone, storage, token) if e.is_folder}
+        for top in sorted(tops & present):
+            yield from walk(storage, top)
+        if "Android" in present:
+            names: set[str] = set()
+            with contextlib.suppress(PhoneError):  # WhatsApp isn't installed
+                names = {e.name for e in _list(phone, _join(storage, _WHATSAPP), token)}
+            for folder in ("WhatsApp Images", "WhatsApp Video", "WhatsApp Animated Gifs"):
+                if folder in names:
+                    yield from walk(storage, f"{_WHATSAPP}/{folder}")
+
+
+def in_order(groups: Iterable[_HasGroup]) -> list[_HasGroup]:
+    """The camera first, other apps last."""
+    order = {"camera": 0, "other": 2}
+    return sorted(groups, key=lambda g: order.get(g.group.key, 1))
+
+
 def scan_phone(
     phone: Phone,
     library: Path,
@@ -445,58 +536,21 @@ def scan_phone(
 ) -> PhoneScan:
     """List the photos and videos on the phone and tell new ones from those imported before.
 
-    ``again`` treats everything as new. Hidden folders (trash, thumbnails) are skipped, and so
-    are downloads and documents. Raises :class:`PhoneError` if the phone can't be read.
+    ``again`` treats everything as new. See :func:`walk_media` for what is left out. Raises
+    :class:`PhoneError` if the phone can't be read.
     """
-    token = is_cancelled if is_cancelled is not None else _null_token
     scan = PhoneScan(phone, library)
-    known = {} if again else _read_history(library, phone)
+    known = {} if again else read_history(library, phone)
     found = {group.key: GroupScan(group) for group in GROUPS}
-    tops = {folder.partition("/")[0] for group in GROUPS for folder in group.folders} - {"Android"}
-
-    def walk(storage: str, folder: str) -> None:
-        for entry in _list(phone, _join(storage, folder), token):
-            path = f"{folder}/{entry.name}"
-            if entry.name.startswith("."):
-                continue
-            if entry.is_folder:
-                walk(storage, path)
-            elif (
-                entry.size > 0
-                and MediaKind.from_suffix(PurePosixPath(path).suffix) is not None
-                and (group := _group_of(path)) is not None
-            ):
-                file = PhoneFile(path, entry.size, entry.modified, storage)
-                if _is_known(file, known):
-                    found[group.key].imported_before += 1
-                else:
-                    found[group.key].new.append(file)
-
     try:
-        for storage in _connect(phone, token):
-            log_and_report(
-                logger,
-                reporter,
-                logging.INFO,
-                f"Reading the list of files on {phone.name}. With thousands of photos this takes "
-                "a minute or two.",
-            )
-            present = {e.name for e in _list(phone, storage, token) if e.is_folder}
-            for top in sorted(tops & present):
-                walk(storage, top)
-            if "Android" in present:
-                with contextlib.suppress(PhoneError):  # WhatsApp isn't installed
-                    names = {e.name for e in _list(phone, _join(storage, _WHATSAPP), token)}
-                    for folder in ("WhatsApp Images", "WhatsApp Video", "WhatsApp Animated Gifs"):
-                        if folder in names:
-                            walk(storage, f"{_WHATSAPP}/{folder}")
-    except _Cancelled:
+        for group, file in walk_media(phone, reporter=reporter, is_cancelled=is_cancelled):
+            if is_unchanged(file, known.get(file.path)):
+                found[group.key].imported_before += 1
+            else:
+                found[group.key].new.append(file)
+    except PhoneCancelled:
         scan.complete = False
-    order = {"camera": 0, "other": 2}
-    scan.groups = sorted(
-        (g for g in found.values() if g.new or g.imported_before),
-        key=lambda g: order.get(g.group.key, 1),
-    )
+    scan.groups = in_order(g for g in found.values() if g.new or g.imported_before)
     return scan
 
 
@@ -544,9 +598,9 @@ class _Copier:
         self._just_listed = False
 
     def copy(self, file: PhoneFile, dest: Path) -> None:
-        """Copy one file. Raises :class:`PhoneError`, or :class:`_Cancelled`."""
+        """Copy one file. Raises :class:`PhoneError`, or :class:`PhoneCancelled`."""
         if self._token.is_cancelled():
-            raise _Cancelled
+            raise PhoneCancelled
         dest.parent.mkdir(parents=True, exist_ok=True)
         leftover = self._leftovers.pop(file.location, None)
         if leftover is not None and leftover.is_file():
@@ -703,7 +757,7 @@ def import_from_phone(
         try:
             for batch in _make_batches(selected, work, limit):
                 _copy_batch(batch, copier, reporter, hand_over)
-        except _Cancelled:
+        except PhoneCancelled:
             pass
         except Exception as exc:
             hand_over(exc)
@@ -804,7 +858,7 @@ def _import_batch(
             continue
         if outcome.cancelled and item.classification == "new" and not item.dest.is_file():
             continue
-        done.append(by_path[path])
+        done.append((by_path[path], item.digest))
         if item.classification == "new":
             result.imported += 1
         else:
@@ -812,6 +866,6 @@ def _import_batch(
     for source, error in errors.items():
         result.failed[source.relative_to(batch.folder).as_posix()] = error
     remember_imported(scan.library, scan.phone, done)
-    result.total_bytes += sum(f.size for f in done)
+    result.total_bytes += sum(f.size for f, _checksum in done)
     if len(done) == len(batch.copied):
         shutil.rmtree(batch.folder)

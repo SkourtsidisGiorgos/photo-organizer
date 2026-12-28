@@ -129,6 +129,17 @@ only copies new files, and pictures you deleted from the library don't come back
 `Screenshots/` and chats to `Chats/`, apart from your photos. This needs a Linux desktop that shows phones
 in its file manager. It is tested with Android; iPhones are supported but untested.
 
+**Free up phone space**, on the same screen, deletes photos from the phone once they are on both drives:
+
+```bash
+photorganizer free-phone-space /drive-a/photos /drive-b/photos              # show what could go
+photorganizer free-phone-space /drive-a/photos /drive-b/photos --execute    # delete it, after asking
+```
+
+A file is deleted only if it was imported, hasn't changed since, and both copies were just read back from
+two different disks without a fault. Everything else stays, with the reason. Photos of the last 30 days stay
+too, unless you choose otherwise (`--keep-days`). Deleting from a phone can't be undone.
+
 ### Other commands
 
 ```bash

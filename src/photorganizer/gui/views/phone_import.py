@@ -7,7 +7,6 @@ runs on a :class:`Worker`.
 
 from __future__ import annotations
 
-import logging
 import re
 import time
 from collections.abc import Callable
@@ -15,42 +14,35 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import humanize
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QComboBox,
     QFileDialog,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
-    QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
-    QWidget,
 )
 
 from photorganizer.core import phone
 from photorganizer.core.templates import DEFAULT_TEMPLATE
+from photorganizer.gui.views.phone_page import KEY_ROLE, PhonePage, fill_reasons, make_table, ticked
 from photorganizer.gui.views.settings import SettingsKey, SettingsStore
-from photorganizer.gui.widgets import make_header, mark_variant, polish_table
-from photorganizer.gui.workers import CancelToken, QtProgressReporter, Worker
+from photorganizer.gui.widgets import make_header, mark_variant
+from photorganizer.gui.workers import CancelToken, QtProgressReporter
 from photorganizer.models import OperationResult
 
 if TYPE_CHECKING:
     from photorganizer.gui.app import MainWindow
 
-logger = logging.getLogger(__name__)
-
 _COLUMNS = ("Import", "New files", "Size", "Imported before", "Goes to")
-_KEY_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 
-_HOW_TO = (
+HOW_TO = (
     "Connect the phone with a USB cable, unlock it, and choose “File transfer” on it. "
     "Then click “Find photos”."
 )
-_NO_PHONE = "No phone found. " + _HOW_TO
+NO_PHONE = "No phone found. " + HOW_TO
 
 
 def _readable(template: str) -> str:
@@ -58,28 +50,21 @@ def _readable(template: str) -> str:
     return re.sub(r"\{(\w+)[^}]*\}", lambda match: match[1].upper(), template)
 
 
-class _PageSignals(QObject):
-    """Internal signals, also a clean hook for tests."""
-
-    #: Emitted on the UI thread whenever a job has fully settled.
-    job_finished = Signal()
-
-
-class PhoneImportPage:
+class PhoneImportPage(PhonePage):
     """Build it, then read :attr:`widget` to mount it."""
 
-    def __init__(
-        self, shell: MainWindow, store: SettingsStore, on_back: Callable[[], None]
-    ) -> None:
-        self._shell = shell
-        self._store = store
-        self._worker: Worker | None = None
-        self._scan: phone.PhoneScan | None = None
-        self._totals = (0, 0)
-        self._started = 0.0
-        self.signals = _PageSignals()
+    _job_name = "Phone import"
+    _almost_done = "Everything is off the phone. Adding the last files…"
 
-        self.widget = QWidget()
+    def __init__(
+        self,
+        shell: MainWindow,
+        store: SettingsStore,
+        on_back: Callable[[], None],
+        on_free_space: Callable[[], None],
+    ) -> None:
+        super().__init__(shell, store)
+        self._scan: phone.PhoneScan | None = None
         root = QVBoxLayout(self.widget)
         root.setContentsMargins(16, 12, 16, 12)
         root.setSpacing(10)
@@ -107,36 +92,27 @@ class PhoneImportPage:
         self.back_btn.clicked.connect(on_back)
         self.find_btn = QPushButton("Find photos")
         self.find_btn.clicked.connect(self._on_find)
-        self.phone_combo = QComboBox()
-        self.phone_combo.setVisible(False)
         self.import_btn = QPushButton("Import")
         mark_variant(self.import_btn, "primary")
         self.import_btn.clicked.connect(self._on_import)
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.clicked.connect(self._on_cancel)
+        self.space_btn = QPushButton("Free up phone space…")
+        self.space_btn.setToolTip("Delete photos from the phone that are safely on both drives")
+        self.space_btn.clicked.connect(on_free_space)
         for button in (self.back_btn, self.find_btn, self.phone_combo, self.import_btn):
             actions.addWidget(button)
         actions.addWidget(self.cancel_btn)
         actions.addStretch(1)
+        actions.addWidget(self.space_btn)
         root.addLayout(actions)
 
-        self.status_label = QLabel(_HOW_TO)
-        self.status_label.setWordWrap(True)
+        self.status_label.setText(HOW_TO)
         root.addWidget(self.status_label)
 
-        self.table = QTableWidget(0, len(_COLUMNS))
-        self.table.setHorizontalHeaderLabels(list(_COLUMNS))
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table = make_table(_COLUMNS)
         self.table.itemChanged.connect(self._update_import_button)
-        polish_table(self.table)
         root.addWidget(self.table, 1)
 
-        self.failed_table = QTableWidget(0, 2)
-        self.failed_table.setHorizontalHeaderLabels(["Not imported", "Why"])
-        self.failed_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.failed_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        polish_table(self.failed_table)
+        self.failed_table = make_table(("Not imported", "Why"))
         self.failed_table.setVisible(False)
         root.addWidget(self.failed_table)
         self._set_running(False)
@@ -170,12 +146,7 @@ class PhoneImportPage:
 
     def chosen_groups(self) -> list[str]:
         """The keys of the ticked groups."""
-        rows = (self.table.item(row, 0) for row in range(self.table.rowCount()))
-        return [
-            str(item.data(_KEY_ROLE))
-            for item in rows
-            if item is not None and item.checkState() == Qt.CheckState.Checked
-        ]
+        return ticked(self.table)
 
     def _update_import_button(self, *_args: object) -> None:
         chosen = self.chosen_groups()
@@ -189,6 +160,7 @@ class PhoneImportPage:
         for control in (self.find_btn, self.library_edit, self.browse_btn, self.phone_combo):
             control.setEnabled(not running)
         self.back_btn.setEnabled(not running)
+        self.space_btn.setEnabled(not running)
         self.table.setEnabled(not running)
         self.cancel_btn.setEnabled(running)
         self._update_import_button()
@@ -216,7 +188,7 @@ class PhoneImportPage:
         def on_done(_result: object) -> None:
             self._show_phones(phones, scans[0].phone if scans else None)
             if not scans:
-                self.status_label.setText(_NO_PHONE)
+                self.status_label.setText(NO_PHONE)
             elif not scans[0].complete:
                 self.status_label.setText("Stopped before the end. Click “Find photos” to restart.")
             else:
@@ -229,21 +201,13 @@ class PhoneImportPage:
             "or two. Keep the phone unlocked."
         )
 
-    def _show_phones(self, phones: list[phone.Phone], current: phone.Phone | None) -> None:
-        self.phone_combo.clear()
-        for found in phones:
-            self.phone_combo.addItem(found.name, found.uri)
-            if found == current:
-                self.phone_combo.setCurrentIndex(self.phone_combo.count() - 1)
-        self.phone_combo.setVisible(len(phones) > 1)
-
     def _show_scan(self, scan: phone.PhoneScan) -> None:
         self._scan = scan
         template = self._store.get_str(SettingsKey.ORGANIZE_TEMPLATE) or DEFAULT_TEMPLATE
         self.table.setRowCount(len(scan.groups))
         for row, found in enumerate(scan.groups):
             check = QTableWidgetItem(found.group.label)
-            check.setData(_KEY_ROLE, found.group.key)
+            check.setData(KEY_ROLE, found.group.key)
             if found.new:
                 check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
                 check.setCheckState(
@@ -313,72 +277,8 @@ class PhoneImportPage:
             text += " Click “Find photos” to try those again."
         else:
             text += (
-                " Now sync your other drive, and keep the photos on the phone until that is done."
+                " Now sync your other drive. After that, “Free up phone space” can delete them "
+                "from the phone."
             )
         self.status_label.setText(text)
-        self.failed_table.setRowCount(len(result.failed))
-        for row, (path, why) in enumerate(sorted(result.failed.items())):
-            self.failed_table.setItem(row, 0, QTableWidgetItem(path))
-            self.failed_table.setItem(row, 1, QTableWidgetItem(why))
-        self.failed_table.setVisible(bool(result.failed))
-
-    # --- Worker lifecycle -------------------------------------------------------------------
-
-    def _start_worker(
-        self,
-        job: Callable[[QtProgressReporter, CancelToken], OperationResult],
-        on_done: Callable[[object], None],
-        status: str,
-    ) -> None:
-        worker = Worker(job, QtProgressReporter())
-        self._worker = worker
-        worker.deliver_to(
-            self.widget,
-            on_done,
-            self._on_failed,
-            on_started=self._on_started,
-            on_progress=self._on_progress,
-        )
-        self._shell.set_status(status)
-        self._set_running(True)
-        worker.start()
-
-    def _on_started(self, total_files: int, total_bytes: int) -> None:
-        self._totals = (total_files, total_bytes)
-        self._shell.set_progress(0, max(total_files, 1))
-
-    def _on_progress(self, files_done: int, bytes_done: int) -> None:
-        files, size = self._totals
-        self._shell.set_progress(files_done, max(files, 1))
-        if files_done >= files:
-            self.status_label.setText("Everything is off the phone. Adding the last files…")
-            return
-        seconds = time.monotonic() - self._started
-        text = (
-            f"{files_done:,} of {files:,} files, {humanize.naturalsize(bytes_done)} of "
-            f"{humanize.naturalsize(size)}"
-        )
-        if seconds > 5 and bytes_done:
-            speed = bytes_done / seconds
-            left = humanize.naturaldelta((size - bytes_done) / speed)
-            text += f", {humanize.naturalsize(speed)}/s, about {left} left"
-        self.status_label.setText(text + ". Keep the phone unlocked and connected.")
-
-    def _on_failed(self, message: str) -> None:
-        self.status_label.setText(message)
-        logger.error("Phone import failed: %s", message)
-        self._finish_worker("Failed")
-
-    def _finish_worker(self, status: str) -> None:
-        cancelled = self._worker is not None and self._worker.is_cancelled()
-        self._worker = None
-        self._shell.clear_progress()
-        self._shell.set_status("Cancelled" if cancelled else status)
-        self._set_running(False)
-        self.signals.job_finished.emit()
-
-    def _on_cancel(self) -> None:
-        if self._worker is not None:
-            self._shell.set_status("Cancelling…")
-            self.status_label.setText("Stopping…")
-            self._worker.cancel()
+        fill_reasons(self.failed_table, result.failed)

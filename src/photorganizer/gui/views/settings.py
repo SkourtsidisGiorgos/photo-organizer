@@ -62,6 +62,7 @@ class SettingsKey:
     DUPLICATE_BULK_STRATEGY: Final = "duplicate_bulk_strategy"
     ORGANIZE_TEMPLATE: Final = "organize_template"
     PAIR_COMPANIONS: Final = "pair_companions"
+    PHONE_KEEP_DAYS: Final = "phone_keep_days"
     BLUR_THRESHOLD: Final = "blur_threshold"
     SMALL_DIMENSION: Final = "small_dimension"
     QUALITY: Final = "quality"
@@ -95,6 +96,7 @@ _DEFAULTS: dict[str, Any] = {
     SettingsKey.DUPLICATE_BULK_STRATEGY: "suggested",
     SettingsKey.ORGANIZE_TEMPLATE: templates.DEFAULT_TEMPLATE,
     SettingsKey.PAIR_COMPANIONS: True,
+    SettingsKey.PHONE_KEEP_DAYS: 30,
     SettingsKey.BLUR_THRESHOLD: 100.0,
     SettingsKey.SMALL_DIMENSION: 400,
     SettingsKey.QUALITY: 95,

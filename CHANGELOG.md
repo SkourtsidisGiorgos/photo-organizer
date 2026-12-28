@@ -47,6 +47,9 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
 
 - **Import from phone** in the Import screen, and `import-phone`: copies new photos and videos straight
   from a phone connected by USB. It continues after an interruption, and only copies what is new.
+- **Free up phone space**, and `free-phone-space`: deletes photos from the phone that are on both drives,
+  after reading back both copies. Only for files imported from now on, because older imports didn't keep
+  the checksum that this needs.
 - **Gallery** can delete the photos you select, from both drives at once, with undo. It lists folders
   outside `YEAR/MM`, such as `Chats/WhatsApp`, on their own, and opens faster on an indexed library.
 - **Gallery** shows a picture for every video, if ffmpeg is installed.

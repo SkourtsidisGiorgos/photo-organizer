@@ -206,11 +206,16 @@ class ImportView:
         root.addWidget(summary_box)
 
         from photorganizer.gui.views.phone_import import PhoneImportPage
+        from photorganizer.gui.views.phone_space import PhoneSpacePage
 
-        self.phone_page = PhoneImportPage(shell, store, self._close_phone_page)
+        self.phone_page = PhoneImportPage(
+            shell, store, self._close_phone_page, self._open_space_page
+        )
+        self.space_page = PhoneSpacePage(shell, store, lambda: self.pages.setCurrentIndex(1))
         self.pages = QStackedWidget()
         self.pages.addWidget(folder_page)
         self.pages.addWidget(self.phone_page.widget)
+        self.pages.addWidget(self.space_page.widget)
         self.widget: QWidget = self.pages
 
         # A plan is only good for the folders and options it was made with.
@@ -224,6 +229,10 @@ class ImportView:
         if library := self.library_edit.text().strip():
             self.phone_page.library_edit.setText(library)
         self.pages.setCurrentIndex(1)
+
+    def _open_space_page(self) -> None:
+        self.space_page.set_library(self.phone_page.library_edit.text().strip())
+        self.pages.setCurrentIndex(2)
 
     def _close_phone_page(self) -> None:
         if library := self.phone_page.library_edit.text().strip():

@@ -27,7 +27,7 @@ from typer.core import TyperGroup
 
 from photorganizer import __version__
 from photorganizer.cli.progress import RichProgressReporter, log_result
-from photorganizer.core import clean, convert, phone, templates, trash
+from photorganizer.core import clean, convert, phone, phone_space, templates, trash
 from photorganizer.core import stats as stats_core
 from photorganizer.core.dedupe import Dedupe, GroupSelection, ReviewGroup, apply_review
 from photorganizer.core.fileops import InsufficientSpaceError
@@ -695,6 +695,26 @@ def import_(
         raise typer.Exit(code=1)
 
 
+def _check_groups(keys: Sequence[str]) -> None:
+    known = [g.key for g in phone.GROUPS]
+    if unknown := [key for key in keys if key not in known]:
+        console.print(
+            f"[red]Error:[/] no group called {escape(', '.join(unknown))}. "
+            f"Choose from: {', '.join(known)}."
+        )
+        raise typer.Exit(code=1)
+
+
+def _first_phone() -> phone.Phone:
+    phones = phone.find_phones()
+    if not phones:
+        console.print(
+            "No phone found. Connect it by USB, unlock it, and choose “File transfer” on it."
+        )
+        raise typer.Exit(code=1)
+    return phones[0]
+
+
 @app.command("import-phone")
 def import_phone(
     library: Path = typer.Argument(..., help="Library root to import into."),
@@ -722,22 +742,11 @@ def import_phone(
     The phone is only read. Dry-run by default; pass --execute to copy.
     """
     _require_dir(library)
-    groups = {g.key: g for g in phone.GROUPS}
-    if unknown := [key for key in only if key not in groups]:
-        console.print(
-            f"[red]Error:[/] no group called {escape(', '.join(unknown))}. "
-            f"Choose from: {', '.join(groups)}."
-        )
-        raise typer.Exit(code=1)
-    chosen = only or [key for key, group in groups.items() if group.suggested]
-    phones = phone.find_phones()
-    if not phones:
-        console.print(
-            "No phone found. Connect it by USB, unlock it, and choose “File transfer” on it."
-        )
-        raise typer.Exit(code=1)
+    _check_groups(only)
+    chosen = only or [group.key for group in phone.GROUPS if group.suggested]
+    device = _first_phone()
     with RichProgressReporter() as reporter:
-        scan = phone.scan_phone(phones[0], library, again=again, reporter=reporter)
+        scan = phone.scan_phone(device, library, again=again, reporter=reporter)
     table = Table(title=escape(scan.phone.name))
     for column in ("Group", "New files", "Size", "Imported before", "Import"):
         table.add_column(column)
@@ -771,6 +780,76 @@ def import_phone(
     if result.stopped:
         console.print(f"[red]{escape(result.stopped)}[/]")
     if result.failed or result.stopped:
+        raise typer.Exit(code=1)
+
+
+@app.command("free-phone-space")
+def free_phone_space(
+    library: Path = typer.Argument(..., help="Library root the phone was imported into."),
+    other: Path = typer.Argument(..., help="The same library on the other drive."),
+    only: list[str] = typer.Option(
+        [], "--only", metavar="GROUP", help="Just this group, such as camera. Can be repeated."
+    ),
+    keep_days: int = typer.Option(
+        30, "--keep-days", min=0, help="Leave files from this many last days on the phone."
+    ),
+    execute_flag: bool = typer.Option(
+        False, "--execute", help="Actually delete. Without this, only what would go is shown."
+    ),
+    yes: bool = typer.Option(False, "--yes", help="Skip the confirmation prompt."),
+) -> None:
+    """Delete photos from the phone that are safely on both drives.
+
+    Both copies of every file are read back from the drives first. Deleting from a phone can't be
+    undone. Dry-run by default; pass --execute to delete.
+    """
+    _require_dir(library)
+    _require_dir(other)
+    _check_groups(only)
+    try:
+        with RichProgressReporter() as reporter:
+            found = phone_space.find_backed_up(
+                _first_phone(), library, other, keep_days=keep_days, reporter=reporter
+            )
+    except ValueError as exc:
+        console.print(f"[red]Error:[/] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    groups = [g for g in found.groups if not only or g.group.key in only]
+    table = Table(title=escape(found.phone.name))
+    for column in ("Group", "On both drives", "Size"):
+        table.add_column(column)
+    for group in groups:
+        table.add_row(
+            f"{group.group.label} ({group.group.key})",
+            f"{len(group.files):,}",
+            humanize.naturalsize(group.total_bytes),
+        )
+    console.print(table)
+    for reason, count in found.kept.most_common():
+        console.print(f"{count:,} file(s) stay on the phone: {escape(reason)}")
+    count = sum(len(g.files) for g in groups)
+    if not count:
+        console.print("[green]Nothing to delete.[/]")
+        return
+    if not execute_flag:
+        console.print("[yellow]DRY RUN[/] — nothing deleted. Pass [bold]--execute[/] to apply.")
+        return
+    if not yes and not typer.confirm(
+        f"Delete {count:,} file(s) from {found.phone.name}? This can't be undone."
+    ):
+        console.print("Aborted.")
+        raise typer.Exit(code=1)
+    with RichProgressReporter() as reporter:
+        result = phone_space.free_space(found, [g.group.key for g in groups], reporter=reporter)
+    for path, why in sorted(result.kept.items()):
+        console.print(f"[yellow]Kept:[/] {escape(path)} ({escape(why)})")
+    console.print(
+        f"{result.deleted:,} deleted from the phone, {humanize.naturalsize(result.freed_bytes)} "
+        f"freed, {len(result.kept):,} kept."
+    )
+    if result.stopped:
+        console.print(f"[red]{escape(result.stopped)}[/]")
+    if result.kept or result.stopped:
         raise typer.Exit(code=1)
 
 

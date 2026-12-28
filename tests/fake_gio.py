@@ -3,7 +3,9 @@
 ``$FAKE_PHONE/files`` is what the phone holds. Files in ``$FAKE_PHONE/is`` make it misbehave:
 ``unplugged``, ``locked``, ``unmounted``, ``forgetful`` (copies are slow until the folder is listed
 again), ``slow`` (always), ``silent`` (copies hang), ``leaving`` (holds how many copies still work).
-Files named ``*cut*`` arrive incomplete while ``cutting`` exists. Every call is added to ``calls``.
+Files named ``*cut*`` arrive incomplete while ``cutting`` exists. Deleting fails for files named
+``*stuck*``, does nothing while ``lying`` exists, and locks the phone while ``locks`` exists.
+Every call is added to ``calls``.
 """
 
 import os
@@ -60,6 +62,17 @@ def main() -> None:
             kind = "(directory)" if entry.is_dir() else "(regular)"
             address = URI + quote(entry.relative_to(ROOT / "files").as_posix())
             print(f"{address}\t{stat.st_size}\t{kind}\ttime::modified={int(stat.st_mtime)}")
+        return
+    if command == "remove":
+        if is_("locks"):
+            (ROOT / "is" / "locked").touch()
+            fail("Object is locked")
+        stuck = [a for a in args if "stuck" in a]
+        for address in args:
+            if address not in stuck and not is_("lying"):
+                local(address).unlink()
+        if stuck:
+            fail("Permission denied")
         return
     source, dest = local(args[0]), Path(args[1])
     left = ROOT / "is" / "leaving"

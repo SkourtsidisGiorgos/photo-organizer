@@ -8,12 +8,14 @@ import pytest
 from PySide6.QtCore import Qt
 
 from phone_helpers import FakePhone
-from photorganizer.core import dates
+from photorganizer.core import dates, disks, phone, sync
 from photorganizer.gui.app import MainWindow
 from photorganizer.gui.log_bus import QtLogHandler
 from photorganizer.gui.views.import_ import ImportView
 from photorganizer.gui.views.phone_import import PhoneImportPage
-from photorganizer.gui.views.settings import SettingsStore
+from photorganizer.gui.views.phone_space import PhoneSpacePage
+from photorganizer.gui.views.settings import SettingsKey, SettingsStore
+from test_sync import corrupt_in_place
 
 
 @pytest.fixture(autouse=True)
@@ -117,3 +119,102 @@ def test_another_library_needs_a_new_look(qtbot, view: ImportView, fake: FakePho
     page.library_edit.setText("/somewhere/else")
     assert not page.import_btn.isEnabled()
     assert page.table.rowCount() == 0
+
+
+# --- Free up phone space --------------------------------------------------------------------
+
+
+@pytest.fixture
+def space(
+    qtbot, view: ImportView, fake: FakePhone, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> PhoneSpacePage:
+    """The page, with one photo that is on both drives and one that isn't imported."""
+    monkeypatch.setattr(disks, "on_same_disk", lambda _a, _b: False)
+    library, other = tmp_path / "library", tmp_path / "other"
+    other.mkdir()
+    fake.put("DCIM/Camera/a.jpg")
+    phone.import_from_phone(phone.scan_phone(phone.find_phones()[0], library), ["camera"])
+    sync.execute(sync.plan(sync.compare(library, other)))
+    fake.put("DCIM/Camera/new.jpg")
+    store = view.phone_page._store
+    store.set(SettingsKey.LAST_SYNC_ROOT_A, str(library))
+    store.set(SettingsKey.LAST_SYNC_ROOT_B, str(other))
+    view.phone_page.space_btn.click()
+    page = view.space_page
+    page.keep_combo.setCurrentIndex(page.keep_combo.findData(0))
+    return page
+
+
+def test_free_space_page_fills_in_the_other_drive(
+    view: ImportView, space: PhoneSpacePage, tmp_path: Path
+) -> None:
+    assert view.pages.currentWidget() is space.widget
+    assert space.library_edit.text() == str(tmp_path / "library")
+    assert space.other_edit.text() == str(tmp_path / "other")
+    space.back_btn.click()
+    assert view.pages.currentWidget() is view.phone_page.widget
+
+
+def test_nothing_is_deleted_without_a_tick_and_a_yes(
+    qtbot, space: PhoneSpacePage, fake: FakePhone
+) -> None:
+    asked: list[tuple[int, str, str]] = []
+
+    def no(*question: object) -> bool:
+        asked.append(question)
+        return False
+
+    space.confirm_delete = no
+    _click(qtbot, space, "find_btn")
+    assert space.chosen_groups() == []
+    assert not space.delete_btn.isEnabled()
+    assert "1 file(s) stay: not imported yet" in space.status_label.text()
+
+    space.table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+    assert space.delete_btn.text().startswith("Delete 1 file(s)")
+    space.delete_btn.click()
+
+    assert [question[0] for question in asked] == [1]
+    assert fake.calls("remove") == []
+    space.confirm_delete = lambda *_question: True
+    _click(qtbot, space, "delete_btn")
+    assert space.status_label.text().startswith("Deleted 1 file(s) from the phone")
+    assert [p.rpartition("/")[2] for p in fake.snapshot()] == ["new.jpg"]
+    assert not space.delete_btn.isEnabled()
+
+
+def test_changing_a_choice_starts_over(qtbot, space: PhoneSpacePage, tmp_path: Path) -> None:
+    changes = (
+        lambda: space.other_edit.setText(str(tmp_path)),
+        lambda: space.keep_combo.setCurrentIndex(0),
+        lambda: space.library_edit.setText(str(tmp_path)),
+    )
+    for change in changes:
+        space.library_edit.setText(str(tmp_path / "library"))
+        space.other_edit.setText(str(tmp_path / "other"))
+        space.keep_combo.setCurrentIndex(space.keep_combo.findData(0))
+        _click(qtbot, space, "find_btn")
+        space.table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        assert space.delete_btn.isEnabled()
+        change()
+        assert not space.delete_btn.isEnabled()
+        assert space.table.rowCount() == 0
+
+
+def test_kept_files_and_problems_are_shown(
+    qtbot, space: PhoneSpacePage, fake: FakePhone, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    space.confirm_delete = lambda *_question: True
+    _click(qtbot, space, "find_btn")
+    corrupt_in_place(next((tmp_path / "other").rglob("a.jpg")))
+    space.table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+    _click(qtbot, space, "delete_btn")
+    assert "1 file(s) were kept" in space.status_label.text()
+    assert "damaged" in space.kept_table.item(0, 1).text()
+
+    monkeypatch.setattr(disks, "on_same_disk", lambda _a, _b: True)
+    _click(qtbot, space, "find_btn")
+    assert "same disk" in space.status_label.text()
+    space.other_edit.setText("/nowhere/photos")
+    space.find_btn.click()
+    assert "Is the drive connected?" in space.status_label.text()
