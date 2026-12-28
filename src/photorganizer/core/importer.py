@@ -36,6 +36,7 @@ from photorganizer.core import index, templates
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.fileops import (
     DestinationExistsError,
+    LandedFiles,
     VerifyFailedError,
     check_free_space,
     copy_verified,
@@ -66,9 +67,6 @@ _TMP_SUFFIX: Final = ".pimport-tmp"
 #: Total attempts (initial + retries) for a single file's copy+verify.
 _MAX_ATTEMPTS: Final = 2
 
-#: Rows written per index commit during execute — bounds work lost if killed mid-batch.
-_BATCH_SIZE: Final = 100
-
 ImportClassification = Literal["new", "already_imported", "duplicate_in_source"]
 
 
@@ -83,11 +81,10 @@ class ImportOverlapError(ValueError):
 class ImportPlanItem:
     """One source file's classification and (prospective) destination.
 
-    ``dest``/``taken``/``date_source`` are resolved for every file, not just ``"new"``
-    ones, so the GUI preview table can show where a skipped file would have landed.
-    Only ``"new"`` items are actually copied by :func:`execute_import`. ``digest`` is
-    the source's content hash when computed during planning (exact mode); ``None`` in
-    fast mode, where :func:`execute_import` hashes the source just before copying it.
+    ``dest`` is where a ``"new"`` file will go. For the others it is where the library has that
+    content already, or will after this import; they are not copied by :func:`execute_import`.
+    ``digest`` is the source's content hash when computed during planning (exact mode); ``None``
+    in fast mode, where :func:`execute_import` hashes the source just before copying it.
     """
 
     source: Path
@@ -426,7 +423,7 @@ def _plan_group(
         result.items.append(
             ImportPlanItem(
                 source=path,
-                dest=dests.get(path) or known.location(keys[path]),
+                dest=dests[path] if classes[path] == "new" else known.location(keys[path]),
                 taken=date.taken,
                 date_source=date.source,
                 classification=classes[path],
@@ -510,6 +507,7 @@ def _copy_with_retry(
                 token=token,
                 replace=replace,
                 before_replace=replaced.send,
+                sync_folder=replace,
             )
         except DestinationExistsError:
             raise
@@ -570,9 +568,9 @@ def execute_import(
     replace = import_plan.duplicate_policy is DuplicatePolicy.REPLACE
     with (
         index.IndexDB(import_plan.library) as db,
+        LandedFiles(import_plan.library, db) as landed,
         TrashSession(import_plan.library, "import-replace") as replaced,
     ):
-        batch = 0
         for item in new_items:
             if token.is_cancelled():
                 result.cancelled = True
@@ -582,7 +580,7 @@ def execute_import(
                 dest_stat = item.dest.stat()
                 now = datetime.now(UTC)
                 is_media = MediaKind.from_suffix(item.dest.suffix) is not None
-                db.upsert(
+                landed.add(
                     index.IndexEntry(
                         relative_path=item.dest.relative_to(import_plan.library).as_posix(),
                         size=dest_stat.st_size,
@@ -598,10 +596,6 @@ def execute_import(
                 result.imported += 1
                 result.total_bytes += item.size
                 progress.on_file(item.dest, item.size)
-                batch += 1
-                if batch >= _BATCH_SIZE:
-                    db.commit()
-                    batch = 0
             except index._Cancelled:
                 result.cancelled = True
                 break
@@ -614,7 +608,6 @@ def execute_import(
                     logging.WARNING,
                     f"Import failed for {item.source.name}: {exc}",
                 )
-        db.commit()
         result.operation_id = replaced.operation_id
 
     result.duration_seconds = time.time() - start

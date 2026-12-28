@@ -36,7 +36,12 @@ from pathlib import Path
 from typing import Final, Literal, get_args
 
 from photorganizer.core import disks, index, library, trash
-from photorganizer.core.fileops import VerifyFailedError, check_free_space, copy_verified
+from photorganizer.core.fileops import (
+    LandedFiles,
+    VerifyFailedError,
+    check_free_space,
+    copy_verified,
+)
 from photorganizer.core.index import CancellableToken, IndexDB, IndexEntry
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
 from photorganizer.models import MediaKind, OperationResult
@@ -995,12 +1000,14 @@ class _Executor:
         self._token = token
         self._stack = stack
         self._dbs: dict[Path, IndexDB] = {}
+        self._landed: dict[Path, LandedFiles] = {}
         self._sessions: dict[tuple[Path, str], trash.TrashSession] = {}
 
     def _db(self, root: Path) -> IndexDB:
         if root not in self._dbs:
             index._ensure_index_dir(root)
-            self._dbs[root] = self._stack.enter_context(IndexDB(root))
+            db = self._dbs[root] = self._stack.enter_context(IndexDB(root))
+            self._landed[root] = self._stack.enter_context(LandedFiles(root, db))
         return self._dbs[root]
 
     def _trash(self, root: Path, kind: str, path: Path, state: FileState | None) -> None:
@@ -1017,6 +1024,12 @@ class _Executor:
                 self._report.quarantine_dir = session.manifest.operation_dir
 
     def run(self, item: SyncPlanItem) -> None:
+        if item.action == "copy":
+            self._copy(item)
+            return
+        # Anything that displaces a file waits until the copies before it are permanent.
+        for landed in self._landed.values():
+            landed.flush()
         if item.action == "quarantine":
             self._quarantine(item)
         elif item.action == "move":
@@ -1042,6 +1055,7 @@ class _Executor:
             token=self._token,
             replace=overwrite,
             before_replace=lambda old: self._trash(dest_root, "sync-overwrite", old, item.replaces),
+            sync_folder=overwrite,
         )
 
         stat = dest.stat()
@@ -1058,9 +1072,8 @@ class _Executor:
         original = self._db(item.source_root).get(item.relative_path)
         if original is not None and original.digest == item.expected_digest:
             landed = replace(landed, taken_at=original.taken_at, date_source=original.date_source)
-        db = self._db(dest_root)
-        db.upsert(landed)
-        db.commit()
+        self._db(dest_root)
+        self._landed[dest_root].add(landed)
         if item.reason in ("deleted_in_a", "deleted_in_b"):
             trash.forget_deletions(dest_root, [(item.relative_path, item.expected_digest.hex())])
 

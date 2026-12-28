@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from photorganizer.core import disks, index, library, sync, trash
+from photorganizer.core import disks, fileops, index, library, sync, trash
 from photorganizer.core.sync import (
     RiskyPlanError,
     SyncRootError,
@@ -647,3 +647,92 @@ def test_two_folders_on_one_disk_are_pointed_out(
     messages: list[str] = []
     compare(a, b, progress=CallbackProgressReporter(on_log=lambda _l, m: messages.append(m)))
     assert any("on the same disk" in m for m in messages)
+
+
+# --- Writing out many small files at once -----------------------------------------------------
+
+
+def _watch_folders(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    written: list[Path] = []
+    monkeypatch.setattr(fileops, "fsync_dir", written.append)
+    return written
+
+
+def test_folders_are_written_out_once_not_for_every_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = _libs(tmp_path, {f"2020/01/{i}.jpg": bytes([i]) for i in range(30)}, {})
+    written = _watch_folders(monkeypatch)
+
+    report = execute(plan(compare(a, b)))
+
+    assert report.copied == 30
+    assert sorted(set(written)) == [b, b / "2020", b / "2020" / "01"]
+    assert len(written) < 10
+    assert verify_identical(a, b).is_identical
+
+
+def test_files_are_recorded_every_few_seconds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = _libs(tmp_path, {f"{i}.jpg": bytes([i]) for i in range(5)}, {})
+    monkeypatch.setattr(fileops, "_FLUSH_SECONDS", 0.0)
+    recorded: list[int] = []
+
+    def count(_path: Path, _size: int) -> None:
+        with index.IndexDB(b) as db:
+            recorded.append(len(db.get_all_entries()))
+
+    execute(plan(compare(a, b)), progress=CallbackProgressReporter(on_file=count))
+    assert recorded == [1, 2, 3, 4, 5]
+
+
+def test_what_was_copied_before_a_cancel_is_recorded(tmp_path: Path) -> None:
+    a, b = _libs(tmp_path, {f"{i}.jpg": bytes([i]) for i in range(9)}, {})
+    done: list[Path] = []
+
+    class Token:
+        def is_cancelled(self) -> bool:
+            return len(done) >= 4
+
+    reporter = CallbackProgressReporter(on_file=lambda path, _size: done.append(path))
+    sync_plan = plan(compare(a, b))
+    report = execute(sync_plan, progress=reporter, is_cancelled=Token())
+
+    assert report.cancelled
+    with index.IndexDB(b) as db:
+        assert len(db.get_all_entries()) == 4
+
+
+def test_a_crash_before_recording_loses_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = _libs(tmp_path, {f"{i}.jpg": bytes([i]) for i in range(3)}, {})
+    with monkeypatch.context() as patch:
+        patch.setattr(fileops.LandedFiles, "flush", lambda self: None)
+        execute(plan(compare(a, b)))
+        with index.IndexDB(b) as db:
+            assert db.get_all_entries() == []
+
+    again = plan(compare(a, b))
+    assert [i for i in again.items if i.action != "skip"] == []
+    assert tree_digests(a) == tree_digests(b)
+
+
+def test_overwriting_waits_until_earlier_copies_are_permanent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = _libs(tmp_path, {"new/1.jpg": b"1", "z.jpg": b"good"}, {"z.jpg": b"old!"})
+    events: list[str] = []
+    monkeypatch.setattr(fileops, "fsync_dir", lambda p: events.append(p.name))
+    real = trash.TrashSession.send
+
+    def send(self: trash.TrashSession, *args: object, **options: object) -> object:
+        events.append("trash")
+        return real(self, *args, **options)
+
+    monkeypatch.setattr(trash.TrashSession, "send", send)
+    report = execute(plan(compare(a, b), "mirror"))
+
+    assert (report.copied, report.overwritten) == (1, 1)
+    assert events.index("new") < events.index("trash")

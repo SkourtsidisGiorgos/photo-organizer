@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from photorganizer.core import index, trash
+from photorganizer.core import fileops, index, trash
 from photorganizer.core.fileops import InsufficientSpaceError
 from photorganizer.core.importer import (
     ImportPlan,
@@ -289,3 +289,33 @@ def test_unreadable_half_of_a_pair_does_not_hold_back_the_other(card: Path, lib:
     assert set(_photos(lib).values()) == {b"jpg"}
     assert plan.scan_failures == [raw]
     assert not is_source_fully_imported(plan, result)
+
+
+def test_known_files_are_shown_where_the_library_has_them(card: Path, lib: Path) -> None:
+    _file(lib / "2019" / "trip.jpg", b"same photo")
+    _file(card / "IMG_1.jpg", b"same photo")
+    _file(card / "IMG_2.jpg", b"new photo")
+    _file(card / "copy" / "IMG_3.jpg", b"new photo")
+
+    items = {i.source.name: i for i in plan_import(card, lib).items}
+
+    assert items["IMG_1.jpg"].dest == lib / "2019" / "trip.jpg"
+    first, second = items["IMG_2.jpg"], items["IMG_3.jpg"]
+    assert {first.classification, second.classification} == {"new", "duplicate_in_source"}
+    assert first.dest == second.dest
+
+
+def test_import_writes_folders_out_once(
+    card: Path, lib: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for i in range(30):
+        _file(card / f"IMG_{i}.jpg", bytes([i]))
+    written: list[Path] = []
+    monkeypatch.setattr(fileops, "fsync_dir", written.append)
+
+    assert execute_import(plan_import(card, lib)).imported == 30
+
+    assert lib / "2021" / "07" in written
+    assert len(written) < 10
+    with index.IndexDB(lib) as db:
+        assert len(db.get_all_entries()) == 30
