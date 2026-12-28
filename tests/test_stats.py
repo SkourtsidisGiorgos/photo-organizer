@@ -220,3 +220,19 @@ def test_files_deleted_since_the_index_make_it_stale(seeded_library: Path) -> No
     (seeded_library / "2020/05/dup_b.jpg").unlink()
     report = stats.generate_report(seeded_library)
     assert (report.storage.pending_files, report.storage.index_stale) == (1, True)
+
+
+def test_albums_screenshots_and_chats_are_not_misplaced(
+    make_jpeg: callable, tmp_path: Path
+) -> None:
+    for name in (
+        "2020/05/Rome/a.jpg",
+        "Screenshots/2020/05/b.jpg",
+        "Chats/Viber/2020/c.jpg",
+        "2020/06/Rome/other month.jpg",
+    ):
+        make_jpeg(tmp_path / name, dt=datetime(2020, 5, 1))
+
+    report = stats.generate_report(tmp_path)
+
+    assert report.structure.misplaced_examples == ["2020/06/Rome/other month.jpg"]

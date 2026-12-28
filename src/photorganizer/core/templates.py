@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TypeAlias
 
 from photorganizer.models import MediaKind
@@ -48,6 +48,13 @@ _MONTH_NAMES: tuple[str, ...] = (
     "November",
     "December",
 )
+
+
+#: Folders at the top of a library that are kept apart from the photos: the import from a phone
+#: fills them, and organizing the library must not empty them again.
+SCREENSHOTS_FOLDER = "Screenshots"
+CHATS_FOLDER = "Chats"
+SEPARATE_FOLDERS: frozenset[str] = frozenset({SCREENSHOTS_FOLDER, CHATS_FOLDER})
 
 
 class TemplateError(ValueError):
@@ -143,6 +150,24 @@ def _parse_cached(template: str) -> tuple[_Segment, ...]:
 def validate_template(template: str) -> None:
     """Validate ``template``, raising :class:`TemplateError` with a clear message if invalid."""
     _parse_cached(template)
+
+
+def kept_folder(folder: PurePosixPath, expected: PurePosixPath) -> PurePosixPath | None:
+    """The folder that a file in ``folder`` was put into on purpose, or ``None``.
+
+    Both paths are relative to the library; ``expected`` is where the file's date says it goes.
+    Two kinds of folders are deliberate: those in :data:`SEPARATE_FOLDERS`, and an album inside
+    the right date folder, like ``2024/12/Christmas``. A folder the template could have made
+    (``2024/12/25``, ``2024/December``) is no album.
+    """
+    if folder.parts and folder.parts[0] in SEPARATE_FOLDERS:
+        return PurePosixPath(folder.parts[0])
+    if folder == expected or not folder.is_relative_to(expected):
+        return None
+    album = folder.parts[len(expected.parts)]
+    if album.isdigit() or album in _MONTH_NAMES or album in {kind.value for kind in MediaKind}:
+        return None
+    return expected / album
 
 
 def render_template(template: str, taken: datetime, kind: MediaKind) -> Path:

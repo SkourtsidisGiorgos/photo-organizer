@@ -290,3 +290,59 @@ def test_planning_stops_when_cancelled(tmp_path: Path) -> None:
     checks = iter([False, False, True])
     organizer = Organizer(tmp_path / "src", tmp_path / "dst")
     assert len(organizer.plan(should_cancel=lambda: next(checks))) == 2
+
+
+# --- Organizing a library in place ----------------------------------------------------------
+
+
+def _library(root: Path) -> Path:
+    for name in (
+        "2021/07/right.jpg",
+        "2021/07/Beach/album.jpg",
+        "2021/08/wrong month.jpg",
+        "Screenshots/2021/07/screen.jpg",
+        "Chats/WhatsApp/2021/chat.jpg",
+        "loose.jpg",
+    ):
+        _file(root / name, name.encode())
+    return root
+
+
+def _organize(source: Path, dest: Path) -> None:
+    Organizer(source, dest, move_files=True).execute()
+
+
+def test_organizing_a_library_keeps_albums_screenshots_and_chats(tmp_path: Path) -> None:
+    library = _library(tmp_path / "photos")
+
+    _organize(library, library)
+
+    assert sorted(_photos(library)) == [
+        "2021/07/Beach/album.jpg",
+        "2021/07/loose.jpg",
+        "2021/07/right.jpg",
+        "2021/07/wrong month.jpg",
+        "Chats/WhatsApp/2021/chat.jpg",
+        "Screenshots/2021/07/screen.jpg",
+    ]
+
+
+def test_organizing_one_year_keeps_its_albums(tmp_path: Path) -> None:
+    library = _library(tmp_path / "photos")
+    _organize(library / "2021", library)
+    assert "2021/07/Beach/album.jpg" in _photos(library)
+
+
+def test_an_album_chosen_as_the_source_is_organized(tmp_path: Path) -> None:
+    library = _library(tmp_path / "photos")
+    _organize(library / "2021" / "07" / "Beach", library)
+    _organize(library / "Screenshots", library)
+    photos = _photos(library)
+    assert "2021/07/album.jpg" in photos
+    assert "2021/07/screen.jpg" in photos
+
+
+def test_folders_outside_the_library_are_organized_as_before(tmp_path: Path) -> None:
+    _file(tmp_path / "download" / "Screenshots" / "x.jpg", b"x")
+    _organize(tmp_path / "download", tmp_path / "photos")
+    assert list(_photos(tmp_path / "photos")) == ["2021/07/x.jpg"]

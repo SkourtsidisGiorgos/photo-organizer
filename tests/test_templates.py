@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -85,3 +85,27 @@ def test_unmatched_closing_brace_rejected() -> None:
 def test_valid_template_does_not_raise() -> None:
     templates.validate_template("{year}/{month}/{day}")
     templates.validate_template(templates.DEFAULT_TEMPLATE)
+
+
+@pytest.mark.parametrize(
+    ("folder", "kept"),
+    [
+        ("Screenshots/2026/03", "Screenshots"),
+        ("Chats/WhatsApp/2026", "Chats"),
+        ("2024/12/Christmas", "2024/12/Christmas"),
+        ("2024/12/Christmas/day 1", "2024/12/Christmas"),
+        ("2024/12", None),  # simply the right folder
+        ("2024/11/Christmas", None),  # an album, but of another month
+        ("2024/12/25", None),  # made by a template with days
+        ("2024/12/video", None),
+        ("2023/Chats", None),
+        (".", None),
+    ],
+)
+def test_folders_that_are_kept_as_they_are(folder: str, kept: str | None) -> None:
+    found = templates.kept_folder(PurePosixPath(folder), PurePosixPath("2024/12"))
+    assert found == (PurePosixPath(kept) if kept else None)
+
+
+def test_a_folder_made_by_another_template_is_no_album() -> None:
+    assert templates.kept_folder(PurePosixPath("2024/December"), PurePosixPath("2024")) is None

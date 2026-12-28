@@ -33,7 +33,7 @@ import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import humanize
 import psutil
@@ -123,7 +123,8 @@ class Organizer:
         Safe to call for a dry-run preview. Within a single planning pass we track names
         already claimed in each target folder so that two source files mapping to the same
         destination name are always both kept (the second is renamed, whatever the duplicate
-        policy). A file that is already where it belongs is skipped. When ``pair_companions``
+        policy). A file that is already where it belongs is skipped, and so is one that was put
+        somewhere on purpose (see :meth:`_is_kept`). When ``pair_companions``
         is enabled (the default), same-basename RAW+JPG/Live-Photo/sidecar groups are detected
         and planned as a unit; disabled, every file plans independently exactly as it always
         has. Cancelling returns the moves planned so far.
@@ -145,6 +146,20 @@ class Organizer:
             target_dir = self.dest_dir / templates.render_template(
                 self.template, taken, primary.kind
             )
+            if self._is_kept(primary.path, target_dir):
+                moves.extend(
+                    PlannedMove(
+                        source=member,
+                        dest=member,
+                        taken=taken,
+                        date_source=date_result.source,
+                        action="skip",
+                        group_primary=primary.path if companions else None,
+                        companion_count=len(companions) if member == primary.path else 0,
+                    )
+                    for member in (primary.path, *companions)
+                )
+                continue
             if target_dir not in folders:
                 folders[target_dir] = FolderNames(target_dir)
             resolved = resolve_destination_group(
@@ -171,6 +186,22 @@ class Organizer:
                     )
                 )
         return moves
+
+    def _is_kept(self, path: Path, target_dir: Path) -> bool:
+        """Whether ``path`` is in an album or a separate folder of the library being organized.
+
+        Screenshots and chat pictures would otherwise be mixed into the photos, and albums
+        dissolved. Choosing such a folder itself as the source still organizes it.
+        """
+        source_dir, dest_dir = self.source_dir.resolve(), self.dest_dir.resolve()
+        folder = source_dir / path.parent.relative_to(self.source_dir)
+        if not folder.is_relative_to(dest_dir):
+            return False
+        kept = templates.kept_folder(
+            PurePosixPath(folder.relative_to(dest_dir).as_posix()),
+            PurePosixPath(target_dir.relative_to(self.dest_dir).as_posix()),
+        )
+        return kept is not None and source_dir in (dest_dir / kept).parents
 
     def left_behind(self, plan: list[PlannedMove]) -> list[Path]:
         """Source files the plan doesn't cover because the app doesn't know their type."""

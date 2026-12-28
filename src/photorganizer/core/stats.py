@@ -373,7 +373,11 @@ def _build_structure_health(
         if e.taken is None or _is_suspicious(e.taken):
             continue  # can't judge placement against a date we don't trust
         actual = PurePosixPath(e.relative_path).parent.as_posix()
-        if actual not in expected_folders(e):
+        expected = expected_folders(e)
+        if actual not in expected and not any(
+            templates.kept_folder(PurePosixPath(actual), PurePosixPath(folder))
+            for folder in expected
+        ):
             sh.misplaced_count += 1
             sh.misplaced_bytes += e.size
             examples.append(e.relative_path)
@@ -482,7 +486,8 @@ def generate_report(
     Uses the content index (instant: cached hashes/dates plus one cheap stat-walk) when
     present; otherwise falls back to a live scan that resolves each file's date on the fly
     (slower — reports progress and honors ``is_cancelled``). Files count as misplaced if they are
-    not in the folder ``template`` gives them. Never writes anything.
+    not in the folder ``template`` gives them, nor somewhere they were put on purpose (see
+    :func:`~photorganizer.core.templates.kept_folder`). Never writes anything.
     """
     templates.validate_template(template)
     token = is_cancelled if is_cancelled is not None else _NULL_TOKEN
