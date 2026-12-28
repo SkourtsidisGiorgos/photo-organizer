@@ -44,6 +44,8 @@ class DriveFacts:
     #: Groups of files that were imported from a phone before.
     phone_groups: tuple[str, ...] = ()
     health: DriveHealth = drive_health.UNKNOWN
+    #: Of its file system, to recognize the drive when it is connected but not open.
+    uuid: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """For saving as JSON."""
@@ -101,6 +103,7 @@ def look_at(root: Path) -> DriveFacts:
         checked_at=checked_at,
         phone_groups=tuple(sorted(phone.imported_groups(root))),
         health=drive_health.check(root),
+        uuid=disks.filesystem_id(root),
     )
 
 

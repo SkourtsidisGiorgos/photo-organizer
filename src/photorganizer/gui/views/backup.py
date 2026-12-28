@@ -8,6 +8,7 @@ syncs the drives, and asks before it deletes anything from the phone. The work i
 
 from __future__ import annotations
 
+import functools
 import logging
 import time
 from collections.abc import Callable
@@ -32,9 +33,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from photorganizer.core import backup, care, disks, index, phone, phone_space, sync
+from photorganizer.core import backup, care, disks, index, phone, phone_space, plugged, sync
 from photorganizer.core.backup import BackupResult, Step, StepState
 from photorganizer.core.care import DriveFacts
+from photorganizer.core.plugged import ClosedDrive, TakenOut
 from photorganizer.core.templates import DEFAULT_TEMPLATE
 from photorganizer.gui.views.phone_page import PageSignals, PhonePage
 from photorganizer.gui.views.phone_space import KEEP_CHOICES
@@ -90,13 +92,18 @@ class BackupView(PhonePage):
         self._facts: list[DriveFacts] = self._load_facts()
         self._look_worker: Worker | None = None
         self._look_again = False
-        self._plugged_in: list[Path] = []
+        self._plugged_in: object = None
+        self._changing = False
+        self._closed: list[ClosedDrive] = []
+        self._can_unplug = False
         self._damaged: sync.LibraryDiff | None = None
         self._outcome: _Note | None = None
         #: Set by the app: go to the Sync screen, and show this compare there if there is one.
         self.open_sync: Callable[[sync.LibraryDiff | None], None] = lambda _d: shell.goto("Sync")
         #: Test seam: ``(plan) -> delete these files from the phone?``.
         self.confirm_delete: Callable[[phone_space.SpacePlan], bool] = self._confirm_dialog
+        #: Test seam: ``(name) -> repair this drive?``.
+        self.confirm_repair: Callable[[str], bool] = self._confirm_repair_dialog
 
         root = QVBoxLayout(self.widget)
         root.setContentsMargins(16, 12, 16, 12)
@@ -124,7 +131,14 @@ class BackupView(PhonePage):
             "This can take hours. If you stop it, it can go on later the same day."
         )
         self.check_btn.clicked.connect(self._on_check)
-        for button in (self.backup_btn, self.check_btn, self.cancel_btn):
+        self.remove_btn = QPushButton("Safely remove drives")
+        self.remove_btn.setToolTip(
+            "Closes the drives and stops them, so they can be unplugged. Unplugging a drive while "
+            "it is still in use can damage it."
+        )
+        self.remove_btn.clicked.connect(self._on_take_out)
+        self.remove_btn.setVisible(plugged.available())
+        for button in (self.backup_btn, self.check_btn, self.remove_btn, self.cancel_btn):
             actions.addWidget(button)
         actions.addStretch(1)
         root.addLayout(actions)
@@ -248,6 +262,7 @@ class BackupView(PhonePage):
             self.keep_combo,
             self.backup_btn,
             self.check_btn,
+            self.remove_btn,
         ):
             control.setEnabled(not running)
         self.cancel_btn.setEnabled(running)
@@ -266,14 +281,23 @@ class BackupView(PhonePage):
 
     def start(self) -> None:
         """Look at the drives now, and whenever one is plugged in or taken out."""
-        self._plugged_in = disks.external_drives()
+        self._plugged_in = self._what_is_there()
         self._timer.start()
         self.look()
 
+    @staticmethod
+    def _what_is_there() -> object:
+        return disks.external_drives(), disks.attached()  # lists the system keeps; no disk access
+
     def _watch_drives(self) -> None:
-        now = disks.external_drives()  # reads a list the system keeps, not the drives
-        if now != self._plugged_in and self._worker is None:
+        now = self._what_is_there()
+        if now != self._plugged_in:
             self._plugged_in = now
+            self._changing = True  # the desktop needs a moment to open a new drive
+        elif self._changing and self._worker is None:
+            self._changing = False
+            if self._can_unplug and self._connected():  # one is back, so that is old news
+                self._outcome, self._can_unplug = None, False
             self.look()
 
     def look(self) -> None:
@@ -284,6 +308,7 @@ class BackupView(PhonePage):
         wanted, known = self._places(), list(self._facts)
         places: list[str] = []
         seen: list[DriveFacts] = []
+        closed: list[ClosedDrive] = []
 
         def job(_rep: QtProgressReporter, _cancel: CancelToken) -> OperationResult:
             places.extend(care.locate(wanted, known))
@@ -293,6 +318,7 @@ class BackupView(PhonePage):
                         seen.append(care.look_at(Path(place)))
                     except OSError as exc:
                         logger.warning("Can't look at %s: %s", place, exc)
+            closed.extend(plugged.closed_drives())
             return OperationResult(processed=len(seen))
 
         def on_done(_result: object) -> None:
@@ -310,6 +336,7 @@ class BackupView(PhonePage):
             older = [f for f in self._facts if f.root in places and f.root not in fresh]
             self._facts = sorted([*seen, *older], key=lambda f: places.index(f.root))
             self._store.set(SettingsKey.KNOWN_DRIVES, [f.to_dict() for f in self._facts])
+            self._closed = closed
             self._tick_groups()
             self._show_drives()
             again, self._look_again = self._look_again, False
@@ -362,6 +389,13 @@ class BackupView(PhonePage):
                 "urgent",
                 ("Open Sync", lambda: self.open_sync(damaged)),
             )
+        if len(self._connected()) < len(self._places()):
+            for drive in self._closed:
+                self._add_note(
+                    f"{self._name_of(drive)} is connected, but not open.",
+                    "normal",
+                    ("Open", functools.partial(self._on_open, drive)),
+                )
         places = self._places()
         due = care.reminders([f for f in self._facts if f.root in places])
         for reminder in due:
@@ -477,7 +511,8 @@ class BackupView(PhonePage):
             self._outcome = (text + " ".join(result.attention), "normal", button)
         else:
             text = "✓ Backup finished. Both drives have all your photos."
-            self._outcome = (text, "good", None)
+            remove = ("Safely remove drives", self._on_take_out) if plugged.available() else None
+            self._outcome = (text, "good", remove)
         self.look()
         if result.space is None:
             return
@@ -528,6 +563,135 @@ class BackupView(PhonePage):
 
         self._start_worker(job, on_done, "Freeing space on the phone…")
         self._on_step("space", "running", "Checking both copies, then deleting…")
+
+    # --- Taking drives out, and opening them ------------------------------------------------
+
+    def _on_take_out(self) -> None:
+        roots = self._connected()
+        if self._worker is not None:
+            return
+        if not roots:
+            self.status_label.setText("No drive is connected.")
+            return
+        results: list[TakenOut] = []
+
+        def job(_rep: QtProgressReporter, _cancel: CancelToken) -> OperationResult:
+            results.extend(plugged.take_out(root) for root in roots)
+            return OperationResult(failed=sum(not r.safe for r in results))
+
+        def on_done(_result: object) -> None:
+            self._finish_worker("Done")
+            self.status_label.setText("")
+            self._show_steps(visible=False)
+            self._can_unplug = all(r.safe for r in results)
+            self._outcome = (self._describe_removal(results), "good", None)
+            if not self._can_unplug:
+                again = ("Try again", self._on_take_out)
+                self._outcome = (self._describe_removal(results), "urgent", again)
+            self.look()
+
+        self._outcome = self._damaged = None
+        self._start_worker(job, on_done, "Closing the drives…")
+        self.cancel_btn.setEnabled(False)
+        self.status_label.setText("Closing the drives. Don't unplug them yet…")
+
+    @staticmethod
+    def _describe_removal(results: list[TakenOut]) -> str:
+        safe = [r.name for r in results if r.safe]
+        text = f"✓ You can unplug {' and '.join(safe)} now." if safe else ""
+        for result in results:
+            if result.safe:
+                continue
+            text += f" Don't unplug {result.name} yet. "
+            if result.users:
+                text += f"It is still used by {', and by '.join(result.users)}. Close that first."
+            else:
+                text += result.problem
+        return text.strip()
+
+    def _name_of(self, drive: ClosedDrive) -> str:
+        """The name it had when it was open. Two drives of one kind often have the same label."""
+        known = next((f.name for f in self._facts if f.uuid and f.uuid == drive.uuid), None)
+        return known or drive.name
+
+    def _on_open(self, drive: ClosedDrive) -> None:
+        if self._worker is not None:
+            return
+        failed: list[tuple[str, bool]] = []
+
+        def job(_rep: QtProgressReporter, _cancel: CancelToken) -> OperationResult:
+            try:
+                plugged.open_drive(drive)
+            except OSError as exc:
+                logger.info("Can't open %s: %s", drive.name, exc)
+                failed.append((str(exc), plugged.needs_repair(drive)))
+            return OperationResult()
+
+        def on_done(_result: object) -> None:
+            self._finish_worker("Done")
+            self.status_label.setText("")
+            if not failed:
+                self.look()
+                return
+            reason, repairable = failed[0]
+            if not repairable:
+                self._outcome = (
+                    f"{self._name_of(drive)} can't be opened. {reason}",
+                    "urgent",
+                    None,
+                )
+            elif self.confirm_repair(self._name_of(drive)):
+                self._repair(drive)
+                return
+            self._show_drives()
+
+        self._outcome = None
+        self._start_worker(job, on_done, "Opening the drive…")
+        self.cancel_btn.setEnabled(False)
+        self.status_label.setText("Opening the drive. If it won't open, it is checked too…")
+
+    def _confirm_repair_dialog(self, name: str) -> bool:
+        reply = QMessageBox.question(
+            self.widget,
+            "Repair the drive",
+            f"{name} wasn't closed properly the last time, so it doesn't open.\n\n"
+            "Repair it now? This corrects the drive's own records and doesn't change your photos. "
+            "Don't unplug the drive while it runs.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _repair(self, drive: ClosedDrive) -> None:
+        problems: list[str] = []
+
+        def job(_rep: QtProgressReporter, _cancel: CancelToken) -> OperationResult:
+            try:
+                if plugged.repair(drive):
+                    plugged.open_drive(drive)
+                else:
+                    problems.append("The repair didn't solve everything.")
+            except OSError as exc:
+                problems.append(str(exc))
+            return OperationResult(failed=len(problems))
+
+        def on_done(_result: object) -> None:
+            self._finish_worker("Done")
+            self.status_label.setText("")
+            name = self._name_of(drive)
+            if not problems:
+                text = f"✓ {name} is repaired and open. Click “Check for damaged files” to be sure."
+                self._outcome = (text, "good", None)
+            else:
+                text = f"{name} can't be repaired here. {problems[0]}"
+                if drive.filesystem == "ntfs":
+                    text += " Connect it to a Windows computer and run “chkdsk” on it."
+                self._outcome = (text, "urgent", None)
+            self.look()
+
+        self._start_worker(job, on_done, "Repairing the drive…")
+        self.cancel_btn.setEnabled(False)
+        self.status_label.setText("Repairing the drive. Don't unplug it…")
 
     # --- Check for damage ---------------------------------------------------------------------
 

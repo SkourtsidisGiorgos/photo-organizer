@@ -9,13 +9,14 @@ import pytest
 from PySide6.QtWidgets import QPushButton
 
 from phone_helpers import FakePhone
-from photorganizer.core import care, dates, disks, drive_health, index, library, sync
+from photorganizer.core import care, dates, disks, drive_health, index, library, plugged, sync
 from photorganizer.core.drive_health import DriveHealth
 from photorganizer.gui.app import MainWindow
 from photorganizer.gui.log_bus import QtLogHandler
 from photorganizer.gui.views.backup import BackupView
 from photorganizer.gui.views.settings import SettingsKey, SettingsStore
 from test_sync import corrupt_in_place, tree_digests
+from udisks_helpers import FakeUDisks
 
 
 @pytest.fixture(autouse=True)
@@ -286,3 +287,139 @@ def test_old_or_broken_memory_is_ignored(qtbot, store: SettingsStore) -> None:
     view = BackupView(window, store)
     qtbot.addWidget(view.widget)
     assert view.note_texts() == []
+
+
+# --- Taking drives out, and opening them -----------------------------------------------------
+
+
+@pytest.fixture
+def system(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drives: tuple[Path, Path]
+) -> FakeUDisks:
+    """Has to come before ``view``, which hides the button if there is no such service."""
+    system = FakeUDisks(tmp_path / "udisks", monkeypatch)
+    for disk, drive in zip(("sdx", "sdy"), drives, strict=True):
+        system.add_drive(disk, mounted=drive.parent)
+    return system
+
+
+def _button(view: BackupView, text: str) -> QPushButton:
+    """The newest one: replaced notes are deleted a moment later."""
+    return [b for b in view.widget.findChildren(QPushButton) if b.text() == text][-1]
+
+
+def test_safely_remove(
+    qtbot, system: FakeUDisks, view: BackupView, drives: tuple[Path, Path], media: Path
+) -> None:
+    _look(qtbot, view)
+    assert not view.remove_btn.isHidden()
+    _click(qtbot, view, view.remove_btn)
+    assert view.note_texts()[0] == "✓ You can unplug ONE and TWO now."
+    assert system.calls() == ["Unmount sdx1", "PowerOff sdx", "Unmount sdy1", "PowerOff sdy"]
+
+    def watch() -> None:
+        view._watch_drives()  # sees the change
+        with qtbot.waitSignal(view.signals.drives_shown, timeout=10000):
+            view._watch_drives()  # and that it is over
+
+    media.rename(media.with_name("away"))
+    media.mkdir()
+    watch()
+    assert view.note_texts()[0] == "✓ You can unplug ONE and TWO now."
+    media.rmdir()
+    media.with_name("away").rename(media)
+    watch()  # they are back, so that is old news
+    assert not any("unplug" in text for text in view.note_texts())
+
+
+def test_a_drive_in_use_is_not_called_safe(
+    qtbot,
+    system: FakeUDisks,
+    view: BackupView,
+    drives: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(plugged, "_WAIT_IF_BUSY", 0)
+    _look(qtbot, view)
+    system.goes_wrong("Unmount", "target is busy")
+    with (drives[0] / "old.jpg").open("rb"):
+        _click(qtbot, view, view.remove_btn)
+    text = view.note_texts()[0]
+    assert "Don't unplug ONE yet. It is still used by this app, in photos/old.jpg." in text
+    assert "✓" not in text
+    system.set(wrong={})
+    _click(qtbot, view, _button(view, "Try again"))
+    assert view.note_texts()[0] == "✓ You can unplug ONE and TWO now."
+
+
+def test_one_drive_can_be_ready_before_the_other(
+    qtbot, system: FakeUDisks, view: BackupView, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(plugged, "_WAIT_IF_BUSY", 0)
+    _look(qtbot, view)
+    system.goes_wrong("Unmount", "target is busy", times=plugged._TRIES_IF_BUSY)
+    _click(qtbot, view, view.remove_btn)
+    assert view.note_texts()[0] == ("✓ You can unplug TWO now. Don't unplug ONE yet. It is in use.")
+    assert not view._can_unplug
+    assert _button(view, "Try again").isEnabled()
+
+
+@pytest.fixture
+def one_closed(
+    qtbot, system: FakeUDisks, view: BackupView, media: Path, monkeypatch: pytest.MonkeyPatch
+) -> FakeUDisks:
+    """Both were seen before. Now TWO is connected, but doesn't open."""
+    ids = {"ONE": "UUID-sdx", "TWO": "UUID-sdy"}
+    monkeypatch.setattr(disks, "filesystem_id", lambda path: ids[path.parent.name])
+    _look(qtbot, view)
+    (media / "TWO").rename(media.parent / "TWO")
+    system.add_drive("sdy")
+    system.set(opens_at=str(media / "TWO"), dirty=True)
+    _look(qtbot, view)
+    return system
+
+
+def test_a_drive_that_does_not_open_is_repaired(
+    qtbot, one_closed: FakeUDisks, view: BackupView
+) -> None:
+    assert "TWO is connected, but not open." in view.note_texts()  # not called by its label
+
+    asked: list[str] = []
+    view.confirm_repair = lambda name: bool(asked.append(name))
+    _button(view, "Open").click()
+    qtbot.waitUntil(lambda: asked == ["TWO"], timeout=15000)
+    assert "Repair sdy1" not in one_closed.calls()  # the answer was no
+    assert "TWO is connected, but not open." in view.note_texts()
+
+    view.confirm_repair = lambda _name: True
+    _button(view, "Open").click()
+    qtbot.waitUntil(lambda: any("is repaired" in t for t in view.note_texts()), timeout=15000)
+    assert one_closed.calls()[-2:] == ["Repair sdy1", "Mount sdy1"]
+
+
+def test_a_drive_that_just_opens(qtbot, one_closed: FakeUDisks, view: BackupView) -> None:
+    one_closed.set(dirty=False)
+    view.confirm_repair = lambda _name: pytest.fail("there is nothing to repair")
+    _click(qtbot, view, _button(view, "Open"))
+    assert one_closed.calls()[-1] == "Mount sdy1"
+
+
+def test_a_drive_that_can_not_be_repaired(qtbot, one_closed: FakeUDisks, view: BackupView) -> None:
+    one_closed.set(beyond_repair=True)
+    view.confirm_repair = lambda _name: True
+    _button(view, "Open").click()
+    qtbot.waitUntil(lambda: any("can't be repaired" in t for t in view.note_texts()), timeout=15000)
+    assert "chkdsk" in view.note_texts()[0]
+    assert one_closed.calls()[-1] == "Repair sdy1"
+
+
+def test_closed_drives_do_not_matter_when_both_are_there(
+    qtbot, system: FakeUDisks, view: BackupView
+) -> None:
+    system.add_drive("sdz")
+    _look(qtbot, view)
+    assert not any("not open" in text for text in view.note_texts())
+
+
+def test_no_button_where_it_can_not_work(view: BackupView) -> None:
+    assert view.remove_btn.isHidden()

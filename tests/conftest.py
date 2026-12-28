@@ -21,7 +21,7 @@ import piexif
 import pytest
 from PIL import Image
 
-from photorganizer.core import disks, drive_health
+from photorganizer.core import disks, drive_health, udisks
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -38,7 +38,10 @@ def _isolate_log_dir(tmp_path_factory: pytest.TempPathFactory) -> None:
 def _no_real_drives(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep tests away from the drives that happen to be plugged into this computer."""
     monkeypatch.setattr(disks, "external_drives", lambda: [])
+    monkeypatch.setattr(disks, "attached", frozenset)
     monkeypatch.setattr(drive_health, "check", lambda _folder: drive_health.UNKNOWN)
+    # Nothing may ever reach the real service: it could close or repair a drive.
+    monkeypatch.setattr(udisks, "_PROGRAM", "/no/such/busctl")
 
 
 @pytest.fixture

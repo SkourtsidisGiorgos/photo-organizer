@@ -51,6 +51,10 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
   reports problems. They are there without the drives, too. `drives` shows the same in a terminal.
 - **Similar photos** in Clean, and `similar`: finds small copies and near-identical shots, to compare side by
   side and delete from both drives. Nothing is chosen for you.
+- **Safely remove drives**, and `eject`: closes and stops the drives, or names the program that still uses
+  them. A drive that is connected but doesn't open is pointed out, and can be repaired after a question.
+- **Drive health** remembers the number of damaged spots of each drive. It warns when the number grows, not
+  for a few old ones.
 - **An icon in the applications menu**: `packaging/install-linux.sh` installs the app for the current user.
   `menu-icon` and a button in Settings add only the icon.
 - **Import from phone** in the Import screen, and `import-phone`: copies new photos and videos straight

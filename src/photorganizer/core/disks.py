@@ -7,12 +7,15 @@ partitions of one disk, whose head would have to jump back and forth.
 
 from __future__ import annotations
 
+import contextlib
 import os
 from pathlib import Path
 
 import psutil
 
 _SYS_BLOCK = Path("/sys/dev/block")
+_ATTACHED = Path("/sys/class/block")
+_BY_UUID = Path("/dev/disk/by-uuid")
 #: Where systems put drives that people plug in.
 _PLUGGED_IN = (Path("/media"), Path("/run/media"), Path("/mnt"), Path("/Volumes"))
 
@@ -29,6 +32,28 @@ def physical_disk(path: Path) -> str | None:
     except (OSError, AttributeError):  # AttributeError: no os.major on Windows
         return None
     return entry.parent.name if (entry / "partition").exists() else entry.name
+
+
+def filesystem_id(path: Path) -> str:
+    """The UUID of the file system that holds ``path``, or ``""`` if that can't be told."""
+    try:
+        device = path.stat().st_dev
+        links = sorted(_BY_UUID.iterdir())
+    except OSError:
+        return ""
+    for link in links:
+        with contextlib.suppress(OSError):
+            if link.stat().st_rdev == device:
+                return link.name
+    return ""
+
+
+def attached() -> frozenset[str]:
+    """The names of all disks and partitions that are there now, open or not. Cheap to ask."""
+    try:
+        return frozenset(entry.name for entry in _ATTACHED.iterdir())
+    except OSError:
+        return frozenset()
 
 
 def on_same_disk(a: Path, b: Path) -> bool | None:

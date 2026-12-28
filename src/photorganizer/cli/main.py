@@ -34,6 +34,7 @@ from photorganizer.core import (
     disks,
     phone,
     phone_space,
+    plugged,
     similar,
     templates,
     trash,
@@ -872,6 +873,9 @@ def drives_command(
 ) -> None:
     """Show when the drives were last synced and checked, and how healthy they are."""
     found = roots or find_on_drives(disks.external_drives())
+    for closed in plugged.closed_drives():
+        text = f"{closed.name} is connected, but not open. The app's Backup page can open it."
+        console.print(f"[yellow]{escape(text)}[/]")
     if not found:
         console.print("No library found on a connected drive. Pass its folder.")
         raise typer.Exit(code=1)
@@ -896,6 +900,32 @@ def drives_command(
     for reminder in due:
         console.print(f"[{'red' if reminder.urgent else 'yellow'}]{escape(reminder.text)}[/]")
     if any(reminder.urgent for reminder in due):
+        raise typer.Exit(code=1)
+
+
+@app.command("eject")
+def eject(
+    roots: list[Path] = typer.Argument(
+        None, help="Folders on the drives. Default: all connected drives with a library."
+    ),
+) -> None:
+    """Close drives and stop them, so they can be unplugged. Says what still uses them."""
+    if not plugged.available():
+        console.print("[red]Error:[/] This works only on Linux. Use the file manager instead.")
+        raise typer.Exit(code=1)
+    found = roots or find_on_drives(disks.external_drives())
+    if not found:
+        console.print("No library found on a connected drive. Pass its folder.")
+        raise typer.Exit(code=1)
+    results = [plugged.take_out(root.resolve()) for root in found]
+    for result in results:
+        if result.safe:
+            console.print(f"[green]You can unplug {escape(result.name)} now.[/]")
+            continue
+        used_by = f" It is used by {', and by '.join(result.users)}." if result.users else ""
+        text = f"Don't unplug {result.name} yet. {result.problem}{used_by}"
+        console.print(f"[red]{escape(text)}[/]")
+    if not all(result.safe for result in results):
         raise typer.Exit(code=1)
 
 

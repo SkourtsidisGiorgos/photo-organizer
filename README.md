@@ -98,9 +98,17 @@ left alone and listed. The Sync page is the place to decide about them. **Check 
 everything on both drives, which takes hours. If you stop it, it goes on where it was when you start it again
 within a day.
 
-In a terminal, `photorganizer drives` shows the same state and reminders. It exits with 1 if something is
-urgent. The health of a drive comes from the drive itself (S.M.A.R.T., through UDisks on Linux). Some USB
-adapters don't pass it on, and a drive can fail without a warning, so it doesn't replace the second copy.
+**Safely remove drives** closes both drives, stops them, and tells you when you can unplug them. If a program
+still uses a drive, it says which one. A drive that is unplugged while it is in use is marked as "not closed
+properly", and Linux doesn't open it the next time. The page then says so, and can repair it after asking you.
+
+In a terminal, `photorganizer drives` shows the same state and reminders, and exits with 1 if something is
+urgent. `photorganizer eject` removes the drives safely.
+
+The health of a drive comes from the drive itself (S.M.A.R.T., through UDisks on Linux). A few damaged spots
+that the drive has replaced are normal, as long as their number stays the same. The app remembers the number
+for each drive, and warns you when it grows. Some USB adapters don't pass this information on, and a drive can
+fail without a warning, so it doesn't replace the second copy.
 
 ### Keeping two drives the same
 
@@ -147,7 +155,7 @@ photorganizer sync run "/media/me/DISK A/photos" "/media/me/DISK B/photos" \
     --mode mirror --allow-delete            # look at the plan, then add --execute
 ```
 
-What this replaces or removes on B goes to B's trash. Unplug B when it is done: a drive that is always
+What this replaces or removes on B goes to B's trash. Remove B safely when it is done: a drive that is always
 connected shares every power surge and mistake with the other one. Two drives in one home can still be
 lost together, so keep a third copy of what matters most somewhere else.
 

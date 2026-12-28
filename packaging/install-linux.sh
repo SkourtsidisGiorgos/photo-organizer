@@ -10,6 +10,11 @@ project=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 home=${XDG_DATA_HOME:-$HOME/.local/share}/photorganizer
 venv=$home/app
 
+if command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -f "$venv/bin/photorganizer" >/dev/null; then
+    echo "Photo Organizer is running. Close it first, then run this again." >&2
+    exit 1
+fi
+
 if [ "${1:-}" = "--remove" ]; then
     if [ -x "$venv/bin/photorganizer" ]; then
         "$venv/bin/photorganizer" menu-icon --remove
