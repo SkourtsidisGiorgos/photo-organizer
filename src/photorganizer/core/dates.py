@@ -41,7 +41,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import IO
 
-from PIL import Image
+from PIL import ExifTags, Image
 
 from photorganizer.models import IMAGE_FORMATS, RAW_FORMATS, VIDEO_FORMATS, DateResult
 
@@ -85,6 +85,24 @@ _QUICKTIME_SUFFIXES: frozenset[str] = frozenset({".mov", ".mp4", ".m4v", ".3gp",
 # largest UTC offset is 14 h, and phones stamp the metadata when recording *ends*.
 _SAME_CLIP_WINDOW = timedelta(hours=20)
 
+_JPEG_SUFFIXES: frozenset[str] = frozenset({".jpg", ".jpeg", ".jpe", ".jfif"})
+# How the segments of a JPG start that hold no date, or one that Pillow can read. An empty text
+# allows anything, and a segment that isn't listed may hold a date.
+_DATELESS_SEGMENTS: dict[str, tuple[bytes, ...]] = {
+    "APP0": (b"JFIF\0", b"JFXX\0"),
+    "APP1": (b"Exif\0",),
+    "APP2": (b"ICC_PROFILE\0", b"MPF\0"),
+    "APP12": (b"Ducky",),
+    "APP13": (b"Photoshop 3.0\0",),
+    "APP14": (b"Adobe",),
+    "COM": (b"",),
+}
+# Photoshop resources that hold EXIF (two kinds) or XMP.
+_DATED_RESOURCES: frozenset[int] = frozenset({0x0422, 0x0423, 0x0424})
+# EXIF tags that exiftool may get a date from: the two dates themselves, in case it understands
+# what Pillow doesn't, then XMP, IPTC, Photoshop, and the camera maker's own notes.
+_TAGS_FOR_EXIFTOOL: frozenset[int] = frozenset({36867, 36868, 700, 33723, 34377, 37500})
+
 # Image formats Pillow may lack a decoder for; failing to open one is not worth a warning.
 _MAYBE_PILLOW: frozenset[str] = frozenset({".heic", ".heif", ".avif"})
 
@@ -100,6 +118,8 @@ _EXIFTOOL_TIMEOUT = 10.0
 _exiftool_available: bool | None = None
 _exiftool_hint_logged = False
 _exiftool_blocked_logged = False
+# A sandbox hides the files from exiftool, so they are opened for it. See _read_exiftool.
+_exiftool_is_sandboxed = False
 
 # An EXIF/exiftool datetime: "YYYY:MM:DD HH:MM:SS", optional fraction, optional UTC offset.
 _EXIF_DATETIME_RE = re.compile(
@@ -126,9 +146,11 @@ _XMP_DATE_FIELDS: tuple[str, ...] = ("DateCreated", "CreateDate")
 def reset_exiftool_cache() -> None:
     """Clear the cached exiftool-availability probe (used by tests)."""
     global _exiftool_available, _exiftool_hint_logged, _exiftool_blocked_logged
+    global _exiftool_is_sandboxed
     _exiftool_available = None
     _exiftool_hint_logged = False
     _exiftool_blocked_logged = False
+    _exiftool_is_sandboxed = False
 
 
 def _run_exiftool(
@@ -237,6 +259,31 @@ def get_exif_date_pillow(path: Path) -> datetime | None:
     return None
 
 
+def _holds_no_other_date(path: Path) -> bool:
+    """Whether exiftool couldn't find a date in this photo either, after Pillow found none.
+
+    Starting it takes up to a second, and chat apps remove the date from thousands of photos. Only
+    a JPG tells so easily: all it has to say comes before the picture. Everything that Pillow
+    doesn't understand counts as a maybe.
+    """
+    try:
+        with Image.open(path) as img:
+            segments = getattr(img, "applist", None)
+            if img.format not in ("JPEG", "MPO") or segments is None:
+                return False
+            if not all(
+                data.startswith(_DATELESS_SEGMENTS.get(name, ())) for name, data in segments
+            ):
+                return False
+            if not _DATED_RESOURCES.isdisjoint(img.info.get("photoshop") or ()):
+                return False
+            main = img.getexif()
+            blocks = (main, main.get_ifd(_EXIF_IFD), main.get_ifd(ExifTags.IFD.IFD1))
+            return all(_TAGS_FOR_EXIFTOOL.isdisjoint(block) for block in blocks)
+    except Exception:  # Pillow raises a wide variety of errors on bad files.
+        return False
+
+
 def _warn_exiftool_blocked(path: Path) -> None:
     """Say (once) that exiftool runs but can't see the user's files."""
     global _exiftool_blocked_logged
@@ -256,16 +303,25 @@ def _read_exiftool(path: Path) -> dict[str, object]:
         *(f"-{f}" for f in _EXIFTOOL_DATE_FIELDS),
         *(f"-{f}" for f in _EXIFTOOL_SUBSEC_FIELDS.values()),
     ]
+
+    def run_on_open_file() -> subprocess.CompletedProcess[str]:
+        with path.open("rb") as f:
+            return _run_exiftool([*fields, "-"], timeout=_EXIFTOOL_TIMEOUT, stdin=f)
+
+    global _exiftool_is_sandboxed
     try:
-        result = _run_exiftool([*fields, str(path.absolute())], timeout=_EXIFTOOL_TIMEOUT)
+        result = run_on_open_file() if _exiftool_is_sandboxed else None
+        if result is None or result.returncode != 0:
+            result = _run_exiftool([*fields, str(path.absolute())], timeout=_EXIFTOOL_TIMEOUT)
         if (
             result.returncode != 0
             and "not found" in (getattr(result, "stderr", None) or "")
             and path.exists()
         ):
             # A sandboxed exiftool can't open the file, but it can read one opened for it.
-            with path.open("rb") as f:
-                result = _run_exiftool([*fields, "-"], timeout=_EXIFTOOL_TIMEOUT, stdin=f)
+            if not _exiftool_is_sandboxed:
+                result = run_on_open_file()
+                _exiftool_is_sandboxed = result.returncode == 0
             if result.returncode != 0:
                 _warn_exiftool_blocked(path)
         if result.returncode != 0:
@@ -427,7 +483,9 @@ def resolve_taken_date(path: Path) -> DateResult:
             return DateResult(taken=taken, source="exif")
 
     # 2. exiftool, for videos and whatever Pillow could not date.
-    taken, is_utc = _exiftool_date(path)
+    taken, is_utc = None, False
+    if suffix not in _JPEG_SUFFIXES or not _holds_no_other_date(path):
+        taken, is_utc = _exiftool_date(path)
     if taken is not None and is_utc:
         named, has_time = _date_in_name(path)
         if named is not None and has_time and abs(named - taken) <= _SAME_CLIP_WINDOW:
