@@ -328,6 +328,11 @@ def test_safely_remove(
     media.mkdir()
     watch()
     assert view.note_texts()[0] == "✓ You can unplug ONE and TWO now."
+    view._timer.start()
+    view._shell.goto("History")
+    with qtbot.waitSignal(view.signals.drives_shown, timeout=10000):
+        view._shell.goto("Backup")
+    assert view.note_texts()[0] == "✓ You can unplug ONE and TWO now."
     media.rmdir()
     media.with_name("away").rename(media)
     watch()  # they are back, so that is old news
@@ -425,3 +430,42 @@ def test_closed_drives_do_not_matter_when_both_are_there(
 
 def test_no_button_where_it_can_not_work(view: BackupView) -> None:
     assert view.remove_btn.isHidden()
+
+
+def test_photos_imported_on_another_page_are_noticed(
+    qtbot, view: BackupView, drives: tuple[Path, Path]
+) -> None:
+    """After importing an SD card, the page must not go on saying that both drives have it all."""
+    with qtbot.waitSignal(view.signals.drives_shown, timeout=10000):
+        view.start()
+    _click(qtbot, view, view.backup_btn)
+    assert view.note_texts()[0] == "✓ Backup finished. Both drives have all your photos."
+
+    view._shell.goto("Import")
+    (drives[0] / "from the card.jpg").write_bytes(b"new")
+    index.update(drives[0])
+    with qtbot.waitSignal(view.signals.drives_shown, timeout=10000):
+        view._shell.goto("Backup")
+    assert view.note_texts() == [
+        "1 file(s) on ONE are not on the other drive yet. If this drive fails, they are lost."
+    ]
+
+
+def test_a_new_empty_drive_is_not_called_backed_up(
+    qtbot, view: BackupView, drives: tuple[Path, Path], media: Path
+) -> None:
+    """The way to replace a broken drive: choose a folder on the new one and back up."""
+    with qtbot.waitSignal(view.signals.drives_shown, timeout=10000):
+        view.start()
+    _click(qtbot, view, view.backup_btn)
+    new = media / "NEW" / "photos"
+    new.mkdir(parents=True)
+    view.edits[1].setText(str(new))
+    with qtbot.waitSignal(view.signals.drives_shown, timeout=10000):
+        view.edits[1].editingFinished.emit()
+        assert view.note_texts() == []  # nothing is known about it yet
+    assert view.note_texts() == ["NEW has no backup yet. Your photos may be on one drive only."]
+
+    _click(qtbot, view, view.backup_btn)
+    assert view.note_texts() == ["✓ Backup finished. Both drives have all your photos."]
+    assert tree_digests(new) == tree_digests(drives[0])

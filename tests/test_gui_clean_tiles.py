@@ -13,7 +13,7 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QListWidgetItem, QMessageBox
 
-from photorganizer.core import index, library, thumbnails, trash
+from photorganizer.core import busy, index, library, thumbnails, trash
 from photorganizer.gui.app import MainWindow
 from photorganizer.gui.log_bus import QtLogHandler
 from photorganizer.gui.views import clean as clean_view
@@ -394,3 +394,27 @@ def test_a_double_click_opens_the_photo_and_leaves_the_tick(
     qtbot.mouseDClick(tiles.viewport(), left, pos=where)
     assert opened == [tiles.path_of(tiles.item(0)).name]
     assert section._chosen() == []
+
+
+def test_photos_stay_listed_while_another_job_has_the_library(
+    qtbot,
+    view: CleanView,
+    drives: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(busy, "_PATIENCE", 0.0)
+    section, before = view.pairs, _photos(drives[0])
+    _find(qtbot, section)
+    listed = section.tiles.count()
+    section.confirm_delete = lambda _count, _size: True
+    section.tiles.item(0).setCheckState(Qt.CheckState.Unchecked)
+    with (
+        busy.working_on("a backup", drives[0]),
+        qtbot.waitSignal(section.signals.scan_finished, timeout=10000),
+    ):
+        section.delete_btn.click()
+    assert _photos(drives[0]) == before
+    assert section.tiles.count() == listed > 0
+    assert "in use by a backup. Nothing was changed" in caplog.text  # the notice bar shows it
+    assert section.delete_btn.isEnabled()  # try again

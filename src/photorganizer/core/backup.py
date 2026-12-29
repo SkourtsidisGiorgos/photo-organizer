@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Final, Literal
 
 from photorganizer.core import disks, history, index, phone, phone_space, sync, templates
+from photorganizer.core.busy import one_at_a_time
 from photorganizer.core.index import CancellableToken
 from photorganizer.events import NULL_REPORTER, ProgressReporter
 
@@ -162,6 +163,7 @@ def _note_if_nothing_new(library: Path, other: Path, result: BackupResult, synce
     history.note(text, library, other, problem=bool(result.attention))
 
 
+@one_at_a_time("a backup", "library", "other")
 def back_up(
     library: Path,
     other: Path,

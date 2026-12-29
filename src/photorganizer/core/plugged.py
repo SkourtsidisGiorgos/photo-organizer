@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from photorganizer.core import disks, udisks
+from photorganizer.core.busy import LibraryBusyError, working_on
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,14 @@ def take_out(folder: Path, *, wait: Callable[[float], None] = time.sleep) -> Tak
     drive = _mount_folder(folder)
     if drive is None:
         return TakenOut(folder, disks.drive_name(folder), False, problem="It isn't plugged in.")
+    try:
+        with working_on("removing the drive", folder):  # a job may have no file open right now
+            return _take_out(folder, drive, wait)
+    except LibraryBusyError as exc:
+        return TakenOut(folder, drive.name, False, problem=str(exc))
+
+
+def _take_out(folder: Path, drive: Path, wait: Callable[[float], None]) -> TakenOut:
     name = drive.name
     try:
         everything = udisks.everything()

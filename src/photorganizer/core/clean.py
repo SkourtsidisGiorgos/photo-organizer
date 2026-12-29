@@ -24,6 +24,7 @@ from pathlib import Path
 from PIL import Image
 
 from photorganizer.core import history, remove, sharpness, trash
+from photorganizer.core.busy import one_at_a_time
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.index import CancellableToken, _null_token, digest_lookup
 from photorganizer.core.scan import is_apple_double, walk_files
@@ -324,6 +325,7 @@ def _with_raw(pairs: Sequence[PairCandidate], reporter: ProgressReporter) -> lis
     return there
 
 
+@one_at_a_time("a deletion", "root", "other_root")
 def delete_pairs(
     root: Path,
     pairs: Sequence[PairCandidate],

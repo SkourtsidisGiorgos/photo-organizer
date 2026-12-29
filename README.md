@@ -4,6 +4,9 @@ A CLI and desktop app for organizing, cleaning, and converting your photo collec
 media into `YEAR/MM/` folders by capture date and provides tools to clean duplicates, convert
 RAW files, and manage your collection.
 
+**[How to use it](src/photorganizer/gui/resources/manual.md)**: a manual with steps for everyday situations, such as new
+photos on an SD card, a full phone, or a broken drive. The app shows it on its **Help** page.
+
 ## Features
 
 - **Back up now**: One button copies new photos from your phone, makes both drives the same, and offers
@@ -36,6 +39,9 @@ RAW files, and manage your collection.
   the library. `photorganizer undo <library>` puts the last batch back. The trash uses disk space
   until you empty it with `photorganizer trash purge`. The desktop app empties batches older than
   30 days when it starts, for the folder chosen in Settings.
+- **One job at a time.** Only one job can change a library, whether it was started on another page, in a second
+  window or in a terminal. The next one waits a few seconds, and then says what is in the way. Looking at photos and
+  searching always works.
 - **The trash is not a backup.** It is on the same drive as the photos.
 
 ## Installation

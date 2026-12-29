@@ -6,6 +6,11 @@ Settings view shows a live-rendered example and rejects an invalid template with
 
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
+
+import pytest
 from PySide6.QtWidgets import QApplication
 
 from photorganizer.core import templates
@@ -68,3 +73,44 @@ def test_settings_view_rejects_invalid_template_without_saving(qtbot, tmp_path) 
     assert "invalid" in view.status_label.text().lower()
     reloaded = SettingsStore(tmp_path / "settings.json")
     assert reloaded.get_str(SettingsKey.ORGANIZE_TEMPLATE) == templates.DEFAULT_TEMPLATE
+
+
+def test_two_windows_keep_each_others_settings(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    one, two = SettingsStore(path), SettingsStore(path)
+    one.set(SettingsKey.LAST_SYNC_ROOT_A, "/a")
+    two.set(SettingsKey.LAST_SYNC_ROOT_B, "/b")
+    assert two.get_str(SettingsKey.LAST_SYNC_ROOT_A) == "/a"
+    now = SettingsStore(path)
+    assert now.get_str(SettingsKey.LAST_SYNC_ROOT_A) == "/a"
+    assert now.get_str(SettingsKey.LAST_SYNC_ROOT_B) == "/b"
+
+
+def test_settings_survive_a_crash_while_saving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "settings.json"
+    store = SettingsStore(path)
+    store.set(SettingsKey.LAST_SYNC_ROOT_A, "/a")
+
+    def full(_fd: int) -> None:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(os, "fsync", full)
+    store.set(SettingsKey.LAST_SYNC_ROOT_B, "/b")
+    assert json.loads(path.read_text())[SettingsKey.LAST_SYNC_ROOT_A] == "/a"
+    assert store.get_str(SettingsKey.LAST_SYNC_ROOT_B) == "/b"
+    assert [p.name for p in tmp_path.iterdir()] == ["settings.json"]
+
+    monkeypatch.undo()  # there is space again: what couldn't be saved is saved now
+    store.set(SettingsKey.THEME, "Dark")
+    assert SettingsStore(path).get_str(SettingsKey.LAST_SYNC_ROOT_B) == "/b"
+
+
+def test_settings_that_are_a_link_stay_one(tmp_path: Path) -> None:
+    real, link = tmp_path / "dotfiles.json", tmp_path / "settings.json"
+    real.write_text("{}")
+    link.symlink_to(real)
+    SettingsStore(link).set(SettingsKey.THEME, "Dark")
+    assert link.is_symlink()
+    assert json.loads(real.read_text())[SettingsKey.THEME] == "Dark"

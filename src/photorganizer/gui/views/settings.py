@@ -16,6 +16,7 @@ keys survive an older build reading/writing the same file.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import logging
@@ -29,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Final, TypeVar
 import humanize
 
 from photorganizer import desktop, logging_setup
-from photorganizer.core import templates, thumbnails, trash
+from photorganizer.core import library, templates, thumbnails, trash
 from photorganizer.core.thumbnails import EvictionReport
 from photorganizer.core.trash import TrashOperationSummary, UndoReport
 from photorganizer.models import MediaKind, OperationResult
@@ -168,6 +169,7 @@ class SettingsStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or default_config_path()
         self._data: dict[str, Any] = self._load()
+        self._unsaved: dict[str, Any] = {}
 
     def _load(self) -> dict[str, Any]:
         data = dict(_DEFAULTS)
@@ -221,25 +223,47 @@ class SettingsStore:
             self.get_str(SettingsKey.LAST_SYNC_ROOT_A),
             self.get_str(SettingsKey.LAST_SYNC_ROOT_B),
         )
-        partner = {a: b, b: a}.get(root, "") if root else ""
-        return partner if partner != root else ""
+        if not (a and b and root) or Path(a) == Path(b):
+            return ""
+        # As paths: a slash at the end makes no difference.
+        return {Path(a): b, Path(b): a}.get(library.home_of(Path(root)), "")
 
     def set(self, key: str, value: Any) -> None:
         """Set ``key`` to ``value`` and persist immediately."""
-        self._data[key] = value
-        self._save()
+        self.update({key: value})
 
     def update(self, values: dict[str, Any]) -> None:
-        """Set several keys at once and persist once."""
-        self._data.update(values)
+        """Set several keys at once and persist once.
+
+        What another window of the app saved in the meantime is kept.
+        """
+        self._unsaved.update(values)
+        self._data |= self._saved_elsewhere() | self._unsaved
         self._save()
 
-    def _save(self) -> None:
+    def _saved_elsewhere(self) -> dict[str, Any]:
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(self._data, indent=2, sort_keys=True), encoding="utf-8")
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _save(self) -> None:
+        # Under another name first: a crash halfway would cost all settings.
+        path = self.path.resolve()  # it can be a link to a file that is kept elsewhere
+        new = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with new.open("w", encoding="utf-8") as file:
+                json.dump(self._data, file, indent=2, sort_keys=True)
+                file.flush()
+                os.fsync(file.fileno())
+            new.replace(path)
+            self._unsaved.clear()
         except OSError as exc:
             logger.warning("Could not write settings %s: %s", self.path, exc)
+            with contextlib.suppress(OSError):
+                new.unlink(missing_ok=True)
 
 
 def follow_library(

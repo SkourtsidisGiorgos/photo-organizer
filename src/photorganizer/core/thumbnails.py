@@ -84,6 +84,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageOps
 
+from photorganizer.core import library
 from photorganizer.models import RAW_FORMATS, VIDEO_FORMATS
 
 logger = logging.getLogger(__name__)
@@ -127,7 +128,7 @@ class Thumbnail:
 
 def cache_dir_for(root: Path) -> Path:
     """The thumbnail cache directory for a library rooted at ``root``."""
-    return root / _PHOTORGANIZER_DIR / _THUMBS_SUBDIR
+    return library.home_of(root) / _PHOTORGANIZER_DIR / _THUMBS_SUBDIR
 
 
 def content_key(path: Path) -> str:

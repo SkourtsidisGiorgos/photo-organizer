@@ -37,6 +37,7 @@ from typing import Final, Protocol, TypeVar
 from urllib.parse import quote, unquote, urlsplit
 
 from photorganizer.core import history, records, templates
+from photorganizer.core.busy import one_at_a_time
 from photorganizer.core.importer import execute_import, plan_import
 from photorganizer.core.index import CancellableToken, IndexDB, _null_token
 from photorganizer.core.scan import STATE_DIR
@@ -756,6 +757,7 @@ def _collect_leftovers(staging: Path, waiting: Path) -> dict[str, Path]:
     }
 
 
+@one_at_a_time("an import from the phone", "scan.library")
 def import_from_phone(
     scan: PhoneScan,
     groups: Sequence[str],

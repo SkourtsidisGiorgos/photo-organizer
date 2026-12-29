@@ -13,6 +13,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -22,8 +23,8 @@ import shiboken6
 from PIL import Image
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QWidget
 
+from photorganizer.core import busy, index, sync, thumbnails, trash
 from photorganizer.core import convert as convert_core
-from photorganizer.core import index, sync, thumbnails, trash
 from photorganizer.gui import app as gui_app
 from photorganizer.gui.app import MainWindow
 from photorganizer.gui.log_bus import QtLogHandler
@@ -638,6 +639,21 @@ def test_start_up_purge_shows_in_the_log_panel(
     QApplication.processEvents()
     assert not manifest.operation_dir.exists()
     assert "Emptied 1 trash operation(s)" in window.log_panel.text.toPlainText()
+
+
+def test_start_up_purge_waits_for_the_next_start_if_a_job_runs(
+    store: SettingsStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(busy, "_PATIENCE", 0.0)
+    root = tmp_path / "lib"
+    manifest = trash.trash(root, "clean-blur", [_write(root / "1.jpg", b"photo")])
+    store.set(SettingsKey.LAST_TRASH_ROOT, str(root))
+    store.set(SettingsKey.TRASH_RETENTION_DAYS, 0)
+    with busy.working_on("a sync", root), ThreadPoolExecutor(1) as another:
+        another.submit(gui_app._purge_trash_on_start, store).result()
+    assert manifest.operation_dir.exists()
+    gui_app._purge_trash_on_start(store)
+    assert not manifest.operation_dir.exists()
 
 
 def test_app_starts_writes_a_log_file_and_applies_the_saved_level(

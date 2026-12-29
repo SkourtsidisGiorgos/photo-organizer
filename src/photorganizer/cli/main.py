@@ -335,7 +335,7 @@ def dedupe(
 @app.command("clean-blur")
 def clean_blur(
     directory: Path = typer.Argument(..., help="Directory to scan."),
-    threshold: float = typer.Option(100.0, "--threshold", help="Lower = more aggressive."),
+    threshold: float = typer.Option(100.0, "--threshold", help="Higher = finds more photos."),
     delete: bool = typer.Option(False, "--delete", help="Actually delete blurry images."),
 ) -> None:
     """Remove blurry images (Laplacian-variance sharpness below threshold)."""

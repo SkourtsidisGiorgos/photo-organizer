@@ -405,9 +405,9 @@ class ImportView:
         self.summary_label.setText(
             f"{counts['new']} new ({humanize.naturalsize(imp_plan.new_bytes)}) · "
             f"{counts['already_imported']} already in library · "
-            f"{counts['duplicate_in_source']} duplicate(s) on source"
+            f"{counts['duplicate_in_source']} duplicate(s) on source."
             + (
-                ". Everything on the source is already in the library."
+                " Everything on the source is already in the library."
                 if is_source_fully_imported(imp_plan, ImportResult())
                 else self._left_behind_note(imp_plan)
             )

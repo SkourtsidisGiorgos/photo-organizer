@@ -25,6 +25,8 @@ from photorganizer.core.scan import STATE_DIR
 logger = logging.getLogger(__name__)
 
 _FILE_NAME: Final = "library.json"
+#: The index, next to it. See :mod:`photorganizer.core.index`.
+INDEX_FILE: Final = "index.sqlite3"
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,10 +84,27 @@ def _write(root: Path, identity: LibraryIdentity) -> None:
     tmp.replace(path)
 
 
+class PartOfLibraryError(OSError, ValueError):
+    """The folder belongs to a library already, so it can't become one of its own."""
+
+
+def refuse_part(root: Path) -> None:
+    """Raise :class:`PartOfLibraryError` if ``root`` is a folder inside a library.
+
+    With an index and a trash of its own, it would keep secrets from the library around it: what
+    was deleted there would come back with the next sync.
+    """
+    if not _is_library(root) and (around := find_root(root)) is not None:
+        raise PartOfLibraryError(
+            f"{root} is a folder inside your library. Choose the whole library instead: {around}"
+        )
+
+
 def identify(root: Path) -> LibraryIdentity:
-    """The library's identity, created on first use."""
+    """The library's identity, created on first use. Raises :class:`PartOfLibraryError`."""
     identity = _read(root)
     if identity is None:
+        refuse_part(root)
         identity = LibraryIdentity(uuid.uuid4().hex)
         _write(root, identity)
     return identity
@@ -139,6 +158,19 @@ def find_on_drives(drives: Iterable[Path]) -> list[Path]:
     return found
 
 
+def _is_library(folder: Path) -> bool:
+    """Whether it has an id or an index. Small pictures or a trash can be in any folder."""
+    return _path(folder).is_file() or (folder / STATE_DIR / INDEX_FILE).is_file()
+
+
 def find_root(folder: Path) -> Path | None:
     """The library that ``folder`` belongs to: itself or a folder above it."""
-    return next((f for f in (folder, *folder.parents) if (f / STATE_DIR).is_dir()), None)
+    return next((f for f in (folder, *folder.parents) if _is_library(f)), None)
+
+
+def home_of(folder: Path) -> Path:
+    """Where the app keeps what it has to remember about ``folder``.
+
+    That is the library it belongs to, or the folder itself if there is none.
+    """
+    return find_root(folder) or folder

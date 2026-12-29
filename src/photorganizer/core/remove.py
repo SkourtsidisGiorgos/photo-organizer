@@ -17,7 +17,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from photorganizer.core import history, trash
+from photorganizer.core import history, library, trash
+from photorganizer.core.busy import one_at_a_time, working_on
 from photorganizer.core.index import checksum, digest_lookup
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
 
@@ -126,6 +127,7 @@ def _trash_on(
     return report
 
 
+@one_at_a_time("a deletion", "root", "other_root")
 def delete_selected(
     root: Path,
     files: Sequence[Path],
@@ -139,9 +141,12 @@ def delete_selected(
     ``other_root`` is the library's folder on the other drive. A file that can't be deleted here
     isn't deleted there. ``kept`` names the files that a file is deleted in favour of: on the other
     drive it goes only if one of those is there too, with the same content. That they are still
-    here is up to the caller. Raises ``ValueError`` if the two folders overlap.
+    here is up to the caller. Raises ``ValueError`` if the two folders overlap. Either folder can be
+    one inside the library.
     """
+    root = library.home_of(root)
     if other_root is not None:
+        other_root = library.home_of(other_root)
         _check_roots(root, other_root)
         if not other_root.is_dir():
             logger.warning("The other drive isn't connected: %s", other_root)
@@ -210,21 +215,21 @@ def undo(report: RemoveReport, *, reporter: ProgressReporter = NULL_REPORTER) ->
     A drive that is no longer connected counts as failed; its files stay in its trash.
     """
     total = trash.UndoReport()
-    for drive in (report.library, report.other):
-        if drive is None or drive.operation_id is None:
-            continue
-        try:
-            part = trash.undo(drive.root, drive.operation_id, reporter=reporter)
-        except OSError as exc:
-            log_and_report(
-                logger, reporter, logging.ERROR, f"Cannot restore files on {drive.root}: {exc}"
-            )
-            total.failed += len(drive.deleted)
-            total.failed_files.extend(str(p) for p in drive.deleted)
-            continue
-        total.restored += part.restored
-        total.already_restored += part.already_restored
-        total.renamed += part.renamed
-        total.failed += part.failed
-        total.failed_files.extend(part.failed_files)
+    drives = [d for d in (report.library, report.other) if d is not None and d.operation_id]
+    with working_on("an undo", *(drive.root for drive in drives)):
+        for drive in drives:
+            try:
+                part = trash.undo(drive.root, drive.operation_id, reporter=reporter)
+            except OSError as exc:
+                log_and_report(
+                    logger, reporter, logging.ERROR, f"Cannot restore files on {drive.root}: {exc}"
+                )
+                total.failed += len(drive.deleted)
+                total.failed_files.extend(str(p) for p in drive.deleted)
+                continue
+            total.restored += part.restored
+            total.already_restored += part.already_restored
+            total.renamed += part.renamed
+            total.failed += part.failed
+            total.failed_files.extend(part.failed_files)
     return total

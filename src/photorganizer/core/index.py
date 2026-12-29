@@ -27,7 +27,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, Protocol, runtime_checkable
 
-from photorganizer.core import history
+from photorganizer.core import history, library
+from photorganizer.core.busy import one_at_a_time
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.scan import STATE_DIR, walk_files
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
@@ -62,7 +63,7 @@ _BATCH_SIZE: Final = 100
 _PHOTORGANIZER_DIR: Final = STATE_DIR
 
 #: Index filename, relative to the library root.
-_INDEX_FILENAME: Final = f"{_PHOTORGANIZER_DIR}/index.sqlite3"
+_INDEX_FILENAME: Final = f"{_PHOTORGANIZER_DIR}/{library.INDEX_FILE}"
 
 
 @runtime_checkable
@@ -192,6 +193,7 @@ class IndexDB:
         self._root = root
         self._db_path = root / _INDEX_FILENAME
         self._conn: sqlite3.Connection | None = None
+        self._later: list[IndexEntry] = []
 
     def _require_conn(self) -> sqlite3.Connection:
         """Return the open connection, asserting it has been established.
@@ -362,6 +364,16 @@ class IndexDB:
             ),
         )
 
+    def upsert_later(self, entry: IndexEntry) -> None:
+        """Like :meth:`upsert`, for entries that take a while to find out.
+
+        They are written together, with the next :meth:`commit`. Written one by one, the first of
+        them would keep the index locked for everyone else until the last file was read.
+        """
+        self._later.append(entry)
+        if len(self._later) >= _BATCH_SIZE:
+            self.commit()
+
     def remove(self, relative_path: str) -> None:
         """Delete an entry by relative path."""
         conn = self._require_conn()
@@ -370,6 +382,9 @@ class IndexDB:
     def commit(self) -> None:
         """Commit the pending transaction."""
         if self._conn is not None:
+            for entry in self._later:
+                self.upsert(entry)
+            self._later.clear()
             self._conn.commit()
 
 
@@ -415,6 +430,7 @@ def _hash_file(path: Path, token: CancellableToken | None = None) -> bytes:
 
 def _ensure_index_dir(root: Path) -> None:
     """Create the state folder, or explain why this library can't be worked on."""
+    library.refuse_part(root)
     folder = root / _PHOTORGANIZER_DIR
     if root.is_dir() and not os.access(folder if folder.is_dir() else root, os.W_OK):
         raise IndexUnusableError(
@@ -491,17 +507,12 @@ def _backfill_missing_dates(db: IndexDB, root: Path, token: CancellableToken) ->
         if e.taken_at is None and MediaKind.from_suffix(Path(e.relative_path).suffix) is not None
     ]
     count = 0
-    batch = 0
     for entry in stale:
         if token.is_cancelled():
             break
         taken_at, date_source = _capture_date(root / entry.relative_path)
-        db.upsert(replace(entry, taken_at=taken_at, date_source=date_source))
+        db.upsert_later(replace(entry, taken_at=taken_at, date_source=date_source))
         count += 1
-        batch += 1
-        if batch >= _BATCH_SIZE:
-            db.commit()
-            batch = 0
     db.commit()
     if count:
         logger.info("Backfilled capture dates for %d previously-uncached file(s).", count)
@@ -527,7 +538,9 @@ def entry_lookup(root: Path) -> Callable[[Path], IndexEntry | None]:
     """A cheap ``path -> index record`` function; never reads a file's content.
 
     Returns ``None`` for files the index doesn't know or that changed since they were indexed.
+    ``root`` can be a folder inside the library.
     """
+    root = library.home_of(root)
     known: dict[str, IndexEntry] = {}
     if index_exists(root):
         try:
@@ -654,8 +667,6 @@ def update(
         deleted = [rel for rel in deleted if rel not in moved_from]
 
         progress.on_start(len(to_hash), sum(disk_files[rel][1] for rel in to_hash))
-        batch = 0
-
         for rel in to_hash:
             if token.is_cancelled():
                 break
@@ -681,7 +692,7 @@ def update(
             # EXIF re-read). See DateSource for what each source means.
             taken_at, date_source = _capture_date(path)
 
-            db.upsert(
+            db.upsert_later(
                 IndexEntry(
                     relative_path=rel,
                     size=size,
@@ -695,20 +706,12 @@ def update(
                 )
             )
             progress.on_file(path, size)
-            batch += 1
-            if batch >= _BATCH_SIZE:
-                db.commit()
-                batch = 0
 
         for rel in deleted:
             if token.is_cancelled():
                 break
             db.remove(rel)
             report.removed += 1
-            batch += 1
-            if batch >= _BATCH_SIZE:
-                db.commit()
-                batch = 0
 
         db.commit()
 
@@ -728,6 +731,7 @@ def update(
     return report
 
 
+@one_at_a_time("a check for damaged files", "root")
 def verify(
     root: Path,
     *,
@@ -753,7 +757,6 @@ def verify(
         due = [e for e in entries if not (cutoff and e.verified_at and e.verified_at >= cutoff)]
         report.skipped = len(entries) - len(due)
         progress.on_start(len(due), sum(e.size for e in due))
-        batch = 0
 
         for entry in due:
             if token.is_cancelled():
@@ -809,11 +812,7 @@ def verify(
                 continue
 
             report.verified += 1
-            db.upsert(replace(entry, verified_at=datetime.now(UTC)))
-            batch += 1
-            if batch >= _BATCH_SIZE:
-                db.commit()
-                batch = 0
+            db.upsert_later(replace(entry, verified_at=datetime.now(UTC)))
 
         db.commit()
 

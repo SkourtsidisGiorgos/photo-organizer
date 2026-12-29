@@ -31,12 +31,14 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, Literal, get_args
 
 from photorganizer.core import disks, history, index, library, phone, trash
+from photorganizer.core.busy import one_at_a_time
 from photorganizer.core.fileops import (
     LandedFiles,
     VerifyFailedError,
@@ -509,7 +511,8 @@ def _on_both(
             raise
 
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="compare") as pool:
-        running = [pool.submit(run, side) for side in sides]
+        # Each thread with a context of its own, so that both belong to this job (see `busy`).
+        running = [pool.submit(copy_context().run, run, side) for side in sides]
         try:
             for future in running:
                 future.result()
@@ -577,6 +580,7 @@ def _pair_moves(only_a: Iterable[str], only_b: Iterable[str], a: _Side, b: _Side
     return moves
 
 
+@one_at_a_time("a comparison of the drives", "root_a", "root_b")
 def compare(
     root_a: Path,
     root_b: Path,
@@ -1198,6 +1202,7 @@ class _Executor:
         self._progress.on_file(victim, item.size)
 
 
+@one_at_a_time("a sync", "sync_plan.root_a", "sync_plan.root_b")
 def execute(
     sync_plan: SyncPlan,
     *,

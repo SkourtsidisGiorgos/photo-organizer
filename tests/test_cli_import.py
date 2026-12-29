@@ -53,7 +53,7 @@ def test_execute_copies_new_and_skips_already_imported(tmp_path: Path) -> None:
     result = runner.invoke(app, ["import", str(source), str(lib), "--execute"])
 
     assert result.exit_code == 0
-    assert "Source not modified" in result.output
+    assert "Source not modified" in " ".join(result.output.split())  # it can be wrapped
     landed = list(lib.rglob("new_photo.jpg"))
     assert len(landed) == 1
     assert landed[0].read_bytes() == b"brand-new-content"

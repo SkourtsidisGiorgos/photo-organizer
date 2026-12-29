@@ -25,6 +25,7 @@ from photorganizer.gui.views.clean import CleanView
 from photorganizer.gui.views.convert import ConvertView
 from photorganizer.gui.views.dashboard import _SHARE_ROLE, DashboardView
 from photorganizer.gui.views.gallery import GalleryView
+from photorganizer.gui.views.help import HelpView
 from photorganizer.gui.views.history import HistoryView
 from photorganizer.gui.views.import_ import ImportView
 from photorganizer.gui.views.organize import OrganizeView
@@ -50,6 +51,7 @@ _VIEWS = {
     "Convert": ConvertView,
     "Sync": SyncView,
     "Settings": SettingsView,
+    "Help": HelpView,
 }
 
 
@@ -154,31 +156,30 @@ def test_the_everyday_pages_come_first(shell: MainWindow) -> None:
         assert not shell.nav.item(row).icon().isNull()
 
 
-@pytest.mark.parametrize("name", _VIEWS)
 @pytest.mark.parametrize("dark", [False, True])
-def test_no_page_is_squashed(
-    qtbot, shell: MainWindow, store: SettingsStore, name: str, dark: bool
-) -> None:
+def test_no_page_is_squashed(qtbot, shell: MainWindow, store: SettingsStore, dark: bool) -> None:
     app = QApplication.instance()
     assert isinstance(app, QApplication)
     before = app.styleSheet()
     try:
+        views = {name: build(shell, store) for name, build in _VIEWS.items()}
+        for name, view in views.items():
+            shell.replace_view(name, view.widget)
         app.setStyleSheet(theme._stylesheet(dark))
-        view = _VIEWS[name](shell, store)
-        shell.replace_view(name, view.widget)
-        shell.goto(name)
         shell.window.resize(1080, 720)
-        QApplication.processEvents()
-        page = view.widget
-        needs = page.minimumSizeHint()
-        assert page.height() >= needs.height()
-        assert page.width() >= needs.width()
-        area = shell.stack.currentWidget()
-        assert isinstance(area, QScrollArea)
-        assert not area.horizontalScrollBar().isVisible(), needs
-        # Only the long pages scroll.
-        if name not in ("Settings", "Dashboard"):
-            assert not area.verticalScrollBar().isVisible(), needs
+        for name, view in views.items():
+            shell.goto(name)
+            QApplication.processEvents()
+            page = view.widget
+            needs = page.minimumSizeHint()
+            assert page.height() >= needs.height(), name
+            assert page.width() >= needs.width(), name
+            area = shell.stack.currentWidget()
+            assert isinstance(area, QScrollArea)
+            assert not area.horizontalScrollBar().isVisible(), (name, needs)
+            # Only the long pages scroll.
+            if name not in ("Settings", "Dashboard"):
+                assert not area.verticalScrollBar().isVisible(), (name, needs)
     finally:
         app.setStyleSheet(before)
 

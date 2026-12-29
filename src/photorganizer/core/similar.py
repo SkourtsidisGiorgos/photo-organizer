@@ -34,6 +34,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from photorganizer.core import index, remove
+from photorganizer.core.busy import one_at_a_time
 from photorganizer.core.dedupe import GroupSelection, MemberInfo, ReviewGroup
 from photorganizer.core.index import CancellableToken, IndexEntry
 from photorganizer.core.scan import STATE_DIR
@@ -109,6 +110,8 @@ class _Looks:
     """The saved looks of a library."""
 
     def __init__(self, root: Path) -> None:
+        #: Not written yet. Written one by one, they would keep other searches out of the file.
+        self._new: list[tuple[object, ...]] = []
         self._path = root / STATE_DIR / _FILE_NAME
         try:
             self._db = self._open()
@@ -137,7 +140,7 @@ class _Looks:
 
     def __exit__(self, *_exc: object) -> None:
         with contextlib.suppress(sqlite3.Error):
-            self._db.commit()
+            self.commit()
         self._db.close()
 
     def load(self) -> dict[bytes, Look]:
@@ -145,13 +148,12 @@ class _Looks:
         return {row[0]: Look(*row[1:]) for row in rows}
 
     def save(self, digest: bytes, look: Look) -> None:
-        self._db.execute(
-            "INSERT OR REPLACE INTO looks VALUES (?, ?, ?, ?, ?, ?)",
-            (digest, look.width, look.height, look.sharpness, look.grey, look.colours),
-        )
+        self._new.append((digest, look.width, look.height, look.sharpness, look.grey, look.colours))
 
     def commit(self) -> None:
+        self._db.executemany("INSERT OR REPLACE INTO looks VALUES (?, ?, ?, ?, ?, ?)", self._new)
         self._db.commit()
+        self._new.clear()
 
 
 def _read_looks(
@@ -383,6 +385,7 @@ def smaller_copies(group: ReviewGroup) -> set[int]:
     }
 
 
+@one_at_a_time("a deletion", "root", "other_root")
 def delete_reviewed(
     root: Path,
     groups: Sequence[ReviewGroup],

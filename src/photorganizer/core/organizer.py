@@ -39,6 +39,7 @@ import humanize
 import psutil
 
 from photorganizer.core import history, index, templates
+from photorganizer.core.busy import working_on
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.fileops import (
     DestinationExistsError,
@@ -227,6 +228,16 @@ class Organizer:
         :class:`OperationResult` gathered so far is returned. Leaving it ``None`` preserves
         the historical, non-cancellable behavior.
         """
+        folders = () if self.dry_run else (self.source_dir, self.dest_dir)
+        with working_on("organizing", *folders):
+            return self._execute(plan, reporter, should_cancel)
+
+    def _execute(
+        self,
+        plan: list[PlannedMove] | None,
+        reporter: ProgressReporter,
+        should_cancel: Callable[[], bool] | None,
+    ) -> OperationResult:
         if plan is None:
             plan = self.plan(should_cancel=should_cancel)
 

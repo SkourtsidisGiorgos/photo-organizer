@@ -211,12 +211,14 @@ def test_drive_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 # --- Reminders -------------------------------------------------------------------------------
 
 
-def _facts(name: str = "ONE", *, synced: int | None = 1, checked: int = 1) -> DriveFacts:
+def _facts(
+    name: str = "ONE", *, synced: int | None = 1, checked: int = 1, seen: int = 0
+) -> DriveFacts:
     return DriveFacts(
         root=f"/media/{name}",
         name=name,
         library_id=name,
-        seen_at=NOW,
+        seen_at=NOW - timedelta(days=seen),
         files=10,
         synced_at=NOW - timedelta(days=synced) if synced is not None else None,
         added_since=0,
@@ -237,8 +239,20 @@ def test_old_syncs_and_checks_are_due() -> None:
     assert _texts(_facts(synced=31)) == ["The last backup was 31 days ago."]
     assert _texts(_facts(checked=91)) == ["ONE was last checked for damaged files 3 months ago."]
     # Seen without the other drive since: the newest sync is the one that counts.
-    assert _texts(_facts("ONE", synced=2), _facts("TWO", synced=60)) == []
+    assert _texts(_facts("ONE", synced=2), _facts("TWO", synced=60, seen=60)) == []
     assert "No backup is on record" in _texts(_facts(synced=None))[0]
+
+
+def test_a_drive_that_was_left_out_of_the_last_backup_is_named() -> None:
+    main = _facts("MAIN", synced=1)
+    assert _texts(main, _facts("NEW", synced=None)) == [
+        "NEW has no backup yet. Your photos may be on one drive only."
+    ]
+    assert _texts(main, _facts("OLD", synced=9)) == [
+        "OLD was not part of the last backup, so photos may be missing there."
+    ]
+    # In a drawer since before that backup, as far as this computer knows: it may have been there.
+    assert _texts(main, _facts("AWAY", synced=9, seen=9)) == []
 
 
 def test_files_with_one_copy_and_dying_drives_come_first() -> None:

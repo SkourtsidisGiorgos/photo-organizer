@@ -158,6 +158,7 @@ class BackupView(PhonePage):
         self._timer = QTimer(self.widget)
         self._timer.setInterval(_WATCH_DRIVES_MS)
         self._timer.timeout.connect(self._watch_drives)
+        shell.when_shown("Backup", self._on_shown)
         self._show_drives()
         self._set_running(False)
 
@@ -259,6 +260,8 @@ class BackupView(PhonePage):
         now = dict(zip(keys, self._places(), strict=True))
         if any(self._store.get_str(key) != place for key, place in now.items()):
             self._store.update(now)
+            self._outcome = self._damaged = None  # that was about other folders
+            self._show_drives()
             self.look()
 
     def _set_running(self, running: bool) -> None:
@@ -307,6 +310,14 @@ class BackupView(PhonePage):
             if self._can_unplug and self._connected():  # one is back, so that is old news
                 self._outcome, self._can_unplug = None, False
             self.look()
+
+    def _on_shown(self) -> None:
+        """Look again: photos may have been imported or deleted on another page since."""
+        if not self._timer.isActive() or self._worker is not None:
+            return
+        if self._outcome is not None and self._outcome[1] == "good" and not self._can_unplug:
+            self._outcome = None  # "both drives have all your photos" may not be true any more
+        self.look()
 
     def look(self) -> None:
         """Find out in the background how the drives are doing, then show it."""
@@ -410,11 +421,12 @@ class BackupView(PhonePage):
                     ("Open", functools.partial(self._on_open, drive)),
                 )
         places = self._places()
-        due = care.reminders([f for f in self._facts if f.root in places])
+        known = [f for f in self._facts if f.root in places]
+        due = care.reminders(known)
         for reminder in due:
             button = ("Check now", self._on_check) if reminder.topic == "check" else None
             self._add_note(reminder.text, "urgent" if reminder.urgent else "normal", button)
-        if not due and len(self._facts) == 2 and self._outcome is None and self._damaged is None:
+        if not due and len(known) == 2 and self._outcome is None and self._damaged is None:
             self._add_note("✓ Nothing is due. Back up after taking new photos.", "good")
 
     def _clear_notes(self) -> None:

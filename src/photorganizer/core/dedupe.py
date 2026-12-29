@@ -31,6 +31,7 @@ from typing import Literal, Protocol
 from PIL import Image
 
 from photorganizer.core import history, remove, trash
+from photorganizer.core.busy import one_at_a_time, working_on
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.index import CancellableToken, _null_token, digest_lookup
 from photorganizer.core.scan import scan
@@ -466,6 +467,18 @@ class Dedupe:
             date_source=date_result.source,
         )
 
+    @staticmethod
+    def _keeper_is_there(group: DuplicateGroup, reporter: ProgressReporter) -> bool:
+        if group.keep.path.is_file():
+            return True
+        log_and_report(
+            logger,
+            reporter,
+            logging.WARNING,
+            f"Keeping every copy of {group.keep.path.name}: the one to keep is gone. Scan again.",
+        )
+        return False
+
     def apply(
         self,
         groups: list[DuplicateGroup],
@@ -478,8 +491,17 @@ class Dedupe:
         Deletion only happens when ``delete=True`` is passed explicitly, and even then
         nothing is unlinked directly: every duplicate in the batch is moved into the
         managed trash (:mod:`photorganizer.core.trash`) as one operation, so a bad run is
-        always recoverable via ``undo``. Each group's keeper is never touched.
+        always recoverable via ``undo``. Each group's keeper is never touched. A group whose
+        keeper is gone by now is left alone.
         """
+        with working_on("a deletion", *((self.directory,) if delete else ())):
+            return self._apply(groups, delete, reporter)
+
+    def _apply(
+        self, groups: list[DuplicateGroup], delete: bool, reporter: ProgressReporter
+    ) -> OperationResult:
+        if delete:
+            groups = [g for g in groups if self._keeper_is_there(g, reporter)]
         result = OperationResult()
         total_dupes = sum(len(g.duplicates) for g in groups)
         reclaimable = sum(g.reclaimable_bytes for g in groups)
@@ -584,6 +606,7 @@ def _chosen(
     return chosen
 
 
+@one_at_a_time("a deletion", "root", "other_root")
 def delete_reviewed(
     root: Path,
     groups: Sequence[ReviewGroup],
@@ -602,6 +625,7 @@ def delete_reviewed(
     )
 
 
+@one_at_a_time("a deletion", "root")
 def apply_review(
     root: Path,
     groups: Sequence[ReviewGroup],

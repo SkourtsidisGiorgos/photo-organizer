@@ -29,6 +29,7 @@ import rawpy
 from PIL import Image
 
 from photorganizer.core import history
+from photorganizer.core.busy import one_at_a_time
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.index import CancellableToken, _null_token
 from photorganizer.core.scan import is_apple_double, walk_files
@@ -139,6 +140,7 @@ def _plan_outputs(source: Path, dest: Path) -> list[tuple[Path, Path]]:
     return pairs
 
 
+@one_at_a_time("a conversion to JPG", "dest")
 def convert_raw_to_jpg(
     source: Path,
     dest: Path,

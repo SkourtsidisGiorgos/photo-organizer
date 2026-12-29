@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
 from photorganizer.core import history, index, templates
+from photorganizer.core.busy import one_at_a_time
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.fileops import (
     DestinationExistsError,
@@ -524,6 +525,7 @@ def _copy_with_retry(
             )
 
 
+@one_at_a_time("an import", "import_plan.library")
 def execute_import(
     import_plan: ImportPlan,
     *,

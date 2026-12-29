@@ -62,7 +62,8 @@ from typing import Final, Literal, Protocol
 
 import humanize
 
-from photorganizer.core import history, records
+from photorganizer.core import history, library, records
+from photorganizer.core.busy import one_at_a_time
 from photorganizer.events import NULL_REPORTER, ProgressReporter, log_and_report
 
 logger = logging.getLogger(__name__)
@@ -480,7 +481,11 @@ def begin(
     written to disk with every entry ``"pending"`` *before* :func:`commit` moves anything —
     so a crash between :func:`begin` and :func:`commit` leaves every original file exactly
     where it was.
+
+    ``root`` can be a folder inside a library. The trash is the library's then: a sync has to find
+    out what was deleted, or it brings the files back.
     """
+    root = library.home_of(root)
     manifest = TrashManifest(
         operation_id=_new_operation_id(root, kind),
         kind=kind,
@@ -551,13 +556,15 @@ def _send_entry(manifest: TrashManifest, entry: TrashedFile, backend: TrashBacke
         raise
 
 
+@one_at_a_time("a deletion", "root")
 def resume(
     root: Path, operation_id: str, *, reporter: ProgressReporter = NULL_REPORTER
 ) -> TrashManifest:
     """Finish an operation interrupted mid-:func:`commit` (a no-op if already finalized)."""
-    return commit(_load_manifest(root, operation_id), reporter=reporter)
+    return commit(_load_manifest(_with_trash(root), operation_id), reporter=reporter)
 
 
+@one_at_a_time("a deletion", "root")
 def trash(
     root: Path,
     kind: str,
@@ -593,7 +600,7 @@ class TrashSession:
     """
 
     def __init__(self, root: Path, kind: str) -> None:
-        self._root = root
+        self._root = library.home_of(root)
         self._kind = kind
         self._seen: set[str] = set()
         self._backend = ManagedTrashBackend()
@@ -633,8 +640,15 @@ class TrashSession:
 # --- Public API: list / undo / purge ----------------------------------------------------
 
 
+def _with_trash(root: Path) -> Path:
+    """The folder whose trash is meant by ``root``: its own, or that of the library around it."""
+    own = root / _PHOTORGANIZER_DIR / _TRASH_DIR
+    return root if own.is_dir() else library.home_of(root)
+
+
 def list_operations(root: Path) -> list[TrashOperationSummary]:
     """List every trash operation under ``root``, newest first."""
+    root = _with_trash(root)
     trash_dir = root / _PHOTORGANIZER_DIR / _TRASH_DIR
     if not trash_dir.is_dir():
         return []
@@ -662,6 +676,7 @@ def list_operations(root: Path) -> list[TrashOperationSummary]:
     return summaries
 
 
+@one_at_a_time("an undo", "root")
 def undo(
     root: Path,
     operation_id: str | None = None,
@@ -677,6 +692,7 @@ def undo(
     it with a `` (restored)`` suffix rather than overwriting, and is reported via
     :attr:`UndoReport.renamed`.
     """
+    root = _with_trash(root)
     if operation_id is None:
         ops = list_operations(root)
         if not ops:
@@ -742,6 +758,7 @@ def _restore_entry(
     reporter.on_file(target, entry.size)
 
 
+@one_at_a_time("emptying the trash", "root")
 def purge(
     root: Path, *, older_than: timedelta, reporter: ProgressReporter = NULL_REPORTER
 ) -> PurgeReport:
@@ -750,6 +767,7 @@ def purge(
     Never invoked automatically without a caller-supplied retention — the CLI requires
     confirmation and the GUI gates this on the user-configured Settings retention.
     """
+    root = _with_trash(root)
     cutoff = datetime.now(UTC) - older_than
     report = PurgeReport()
     for summary in list_operations(root):
@@ -900,6 +918,7 @@ def _parse_time(value: object) -> datetime:
 
 def trash_size(root: Path) -> int:
     """Total bytes of trashed *content* currently held under ``root`` (manifests excluded)."""
+    root = _with_trash(root)
     trash_dir = root / _PHOTORGANIZER_DIR / _TRASH_DIR
     if not trash_dir.is_dir():
         return 0

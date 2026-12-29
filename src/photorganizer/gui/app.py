@@ -51,6 +51,7 @@ _SECTIONS = (
     "Convert",
     "Sync",
     "Settings",
+    "Help",
 )
 
 #: Log levels offered by the panel's level filter.
@@ -438,6 +439,7 @@ def _purge_trash_on_start(store: object) -> None:
     from datetime import timedelta
 
     from photorganizer.core import trash
+    from photorganizer.core.busy import LibraryBusyError
 
     from .views.settings import SettingsKey, SettingsStore
 
@@ -449,7 +451,11 @@ def _purge_trash_on_start(store: object) -> None:
     if not root.is_dir():
         return
     retention_days = store.get_int(SettingsKey.TRASH_RETENTION_DAYS)
-    report = trash.purge(root, older_than=timedelta(days=retention_days))
+    try:
+        report = trash.purge(root, older_than=timedelta(days=retention_days))
+    except LibraryBusyError as exc:  # there is time until the next start
+        logger.info("Not emptying the trash now: %s", exc)
+        return
     if report.purged_operations:
         _tell_user(
             f"Emptied {report.purged_operations} trash operation(s) older than "
@@ -535,6 +541,7 @@ def main() -> int:
     from .views.convert import ConvertView
     from .views.dashboard import DashboardView
     from .views.gallery import GalleryView
+    from .views.help import HelpView
     from .views.history import HistoryView
     from .views.import_ import ImportView
     from .views.organize import OrganizeView
@@ -593,6 +600,8 @@ def main() -> int:
 
     settings = SettingsView(window, store)
     window.replace_view("Settings", settings.widget)
+
+    window.replace_view("Help", HelpView(window, store).widget)
 
     window.goto("Backup")
     window.remember_layout(store)

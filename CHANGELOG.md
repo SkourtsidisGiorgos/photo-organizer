@@ -8,6 +8,24 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
 
 ### Fixed
 
+- **Two jobs at once** can't get in each other's way any more, not even from two windows or a terminal. Before,
+  emptying the trash while a deletion was being undone lost the photos that weren't back yet; two reviews in Clean
+  could each delete the copy that the other one kept; two imports with the same file names both failed; and a check
+  for damage called photos unreadable that were being deleted. A drive that is in use isn't removed either.
+- **Deleting in a folder inside the library**, such as one year opened in the Gallery or given to `dedupe` or
+  `clean-blur`, now uses the trash of the library. That folder got a hidden trash of its own before, so the next sync
+  didn't know about the deletion and brought the photos back. Such a folder can't become a library of its own either.
+- "Delete from the other drive" also finds the other drive if a folder was typed with a slash at the end.
+- **Photos without a date inside**, such as those from WhatsApp, are read much faster. `exiftool` was started for each
+  of them, which takes up to a second, to look for a date that isn't there. If `exiftool` runs in a sandbox that hides
+  your files, it isn't started twice for every video any more either.
+- `clean-blur --help` had the direction of `--threshold` the wrong way round: a higher number finds more photos.
+- **Backup** looks at the drives again whenever you open it. After importing an SD card, it went on saying that
+  nothing was due, or that both drives had all photos.
+- **Backup** says so when a drive has no backup yet, or wasn't part of the last one.
+- An import no longer stops with "database is locked" while new photos are being read on another page.
+- **Settings** survive a crash while they are saved, and a second window no longer overwrites those of the first.
+- `dedupe --delete` leaves a group alone if the copy to keep has disappeared since the search.
 - Rows with an uncertain date can be read in the dark theme.
 - **Import from phone**: both drives now know what was imported, not only the one the files went to first. If
   that one had failed, photos you deleted on purpose would have come back from the phone.
@@ -48,6 +66,8 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
 
 ### Added
 
+- **Help**, a page with a manual: what to do with a full SD card or phone, photos you don't need, a photo deleted by
+  mistake, or a broken drive.
 - **Backup**, the page the app now opens with: one button imports from the phone, syncs both drives, and
   then asks whether to free up space on the phone. It finds the drives by itself, also under a new name.
 - **Reminders** on that page: an old backup or check, files that are on one drive only, and a drive that

@@ -25,6 +25,7 @@ from typing import Final
 import humanize
 
 from photorganizer.core import disks, history, index, phone
+from photorganizer.core.busy import one_at_a_time
 from photorganizer.core.index import CancellableToken
 from photorganizer.core.phone import (
     ImportRecord,
@@ -269,6 +270,7 @@ class _Remover:
         return {}
 
 
+@one_at_a_time("freeing space on the phone", "plan.library", "plan.other")
 def free_space(
     plan: SpacePlan,
     groups: Sequence[str],

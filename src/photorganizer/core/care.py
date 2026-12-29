@@ -161,6 +161,19 @@ def reminders(drives: Sequence[DriveFacts], *, now: datetime | None = None) -> l
                 )
             )
     synced = [d.synced_at for d in drives if d.synced_at is not None]
+    for drive in drives:
+        # A sync writes the same time on both drives. A drive that isn't connected and was last seen
+        # before that sync may well have been part of it.
+        if synced and drive.synced_at != max(synced) and drive.seen_at >= max(synced):
+            found.append(
+                Reminder(
+                    "backup",
+                    f"{drive.name} was not part of the last backup, so photos may be missing there."
+                    if drive.synced_at is not None
+                    else f"{drive.name} has no backup yet. Your photos may be on one drive only.",
+                    urgent=True,
+                )
+            )
     if not synced:
         found.append(
             Reminder("backup", "No backup is on record yet. Connect both drives and make one.")
