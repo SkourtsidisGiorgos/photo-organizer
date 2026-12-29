@@ -236,6 +236,9 @@ photos they found. Ticked photos stay: click the ones that can go, then press De
 photo in full size. With "Also delete from", the files go from both drives, and a file stays on the other
 drive if the copy you keep isn't there.
 
+The first search for blurry photos reads every picture, which takes roughly 25 minutes for 20,000 pictures on a USB
+hard disk. The result is remembered, so later searches only read new ones, also if you choose another limit.
+
 Warnings appear in a bar at the bottom of the window. **Show log** has the details.
 
 Videos show a picture if [ffmpeg](https://ffmpeg.org/) is installed. The computer doesn't go to sleep by

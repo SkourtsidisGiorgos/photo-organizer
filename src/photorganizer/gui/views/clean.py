@@ -486,7 +486,8 @@ class _BlurrySection(_CleanSection[clean.BlurCandidate]):
     noun = "blurry photos"
     explanation = (
         "Lists the photos with the least detail, the blurriest first. A sharp photo of a plain "
-        "wall or the sky can be among them, so look before you delete."
+        "wall or the sky can be among them, so look before you delete. The first search reads "
+        "every picture and can take half an hour. After that, only new ones."
     )
 
     def build_options(self) -> QHBoxLayout | None:

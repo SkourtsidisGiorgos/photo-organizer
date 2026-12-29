@@ -56,6 +56,8 @@ A safety and correctness pass over everything that copies, moves, or deletes pho
   side and delete from both drives. Nothing is chosen for you.
 - **Safely remove drives**, and `eject`: closes and stops the drives, or names the program that still uses
   them. A drive that is connected but doesn't open is pointed out, and can be repaired after a question.
+- **Blurry** in Clean remembers how sharp each picture is. The first search of a library reads every picture and
+  takes about half as long as before; the next ones only read new pictures, also with another limit.
 - **Drive health** remembers the number of damaged spots of each drive. It warns when the number grows, not
   for a few old ones.
 - **Clean** shows the photos it found in Blurry, Small images and JPG + RAW, so you can look at them and

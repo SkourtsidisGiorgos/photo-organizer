@@ -206,25 +206,25 @@ def test_clean_scan_can_be_cancelled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from photorganizer.core import clean
+    from photorganizer.core import sharpness
 
-    for i in range(20):
+    for i in range(100):
         _picture(tmp_path / "photos" / f"{i}.jpg")
     view = CleanView(shell, store)
     qtbot.addWidget(view.widget)
     section = view.blurry
     section.dir_edit.setText(str(tmp_path / "photos"))
-    scored: list[Path] = []
+    scored: list[bytes] = []
 
-    def score(path: Path) -> float:
-        scored.append(path)
+    def score(data: bytes) -> float:
+        scored.append(data)
         assert section._worker is not None
         section._worker.cancel()
         return 0.0
 
-    monkeypatch.setattr(clean, "get_blur_score", score)
+    monkeypatch.setattr(sharpness, "measure", score)
     _settle(qtbot, section.signals.scan_finished, section._on_scan)
-    assert len(scored) == 1
+    assert 1 <= len(scored) < 50  # those that were read already are still measured
     assert "stopped" in section.summary_label.text()
     assert shell.status_label.text() == "Cancelled"
     assert not shell.progress.isVisibleTo(shell.window)

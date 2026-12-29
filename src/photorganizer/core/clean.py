@@ -4,8 +4,8 @@ Each operation has a pure *find* step (returns candidates, no side effects) and 
 step that deletes only when ``delete=True`` (default dry-run), logging every removal and
 reporting via :mod:`photorganizer.events`.
 
-- Blur: Laplacian-variance sharpness (``blur_detector.py``); score below ``threshold`` is
-  blurry. Lower threshold = more aggressive.
+- Blur: Laplacian-variance sharpness (:mod:`photorganizer.core.sharpness`); a score below
+  ``threshold`` is blurry, so a higher threshold finds more.
 - Small images: largest side below ``max_dimension`` (``small_image_cleaner.py``).
 - DNG+JPG pairs: the JPG a camera saves alongside its DNG is redundant (``dng_jpg_cleaner.py``);
   the JPG is removed, the RAW kept. Camera counters wrap around and reset, so the same file name
@@ -21,10 +21,9 @@ from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
-import cv2
 from PIL import Image
 
-from photorganizer.core import history, remove, trash
+from photorganizer.core import history, remove, sharpness, trash
 from photorganizer.core.dates import resolve_taken_date
 from photorganizer.core.index import CancellableToken, _null_token, digest_lookup
 from photorganizer.core.scan import is_apple_double, walk_files
@@ -173,21 +172,6 @@ def _safe_size(path: Path) -> int:
 # --- Blur ----------------------------------------------------------------------------
 
 
-def get_blur_score(image_path: Path) -> float:
-    """Laplacian-variance sharpness score; lower = blurrier.
-
-    Returns ``inf`` for images OpenCV cannot read, so callers skip them rather than delete.
-    """
-    try:
-        img = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
-        if img is None:
-            raise ValueError("OpenCV failed to load image")
-        return float(cv2.Laplacian(img, cv2.CV_64F).var())
-    except Exception as exc:
-        logger.warning("Could not score %s: %s", image_path, exc)
-        return float("inf")
-
-
 def find_blurry_images(
     directory: Path,
     *,
@@ -195,14 +179,17 @@ def find_blurry_images(
     reporter: ProgressReporter = NULL_REPORTER,
     is_cancelled: CancellableToken | None = None,
 ) -> list[BlurCandidate]:
-    """Find images whose sharpness score is below ``threshold`` (blurriest first)."""
-    candidates: list[BlurCandidate] = []
-    for path in _each(_iter_files(directory, _BLUR_FORMATS), reporter, is_cancelled):
-        score = get_blur_score(path)
-        if score == float("inf"):
-            continue
-        if score < threshold:
-            candidates.append(BlurCandidate(path=path, score=score, size=_safe_size(path)))
+    """Find images whose sharpness score is below ``threshold`` (blurriest first).
+
+    Only pictures that were never measured are read, see :mod:`photorganizer.core.sharpness`.
+    """
+    files = _iter_files(directory, _BLUR_FORMATS)
+    token = is_cancelled if is_cancelled is not None else _null_token
+    candidates = [
+        BlurCandidate(path=path, score=score, size=_safe_size(path))
+        for path, score in sharpness.scores(directory, files, reporter, token)
+        if score < threshold
+    ]
     candidates.sort(key=lambda c: c.score)
     return candidates
 
